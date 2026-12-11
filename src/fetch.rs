@@ -96,9 +96,17 @@ pub fn installed() -> Option<PathBuf> {
     path.is_file().then_some(path)
 }
 
+/// One download at a time in this process: tasks that need the browser together wait for
+/// the first one's download instead of writing the same staging files.
+static DOWNLOAD: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 /// The browser's executable, downloaded and unpacked first when it is missing.
 pub async fn chrome() -> Result<PathBuf, String> {
     let (platform, sha256, executable) = build()?;
+    if let Some(path) = installed() {
+        return Ok(path);
+    }
+    let _only = DOWNLOAD.lock().await;
     if let Some(path) = installed() {
         return Ok(path);
     }
@@ -312,6 +320,8 @@ mod tests {
         writer.finish().unwrap();
     }
 
+    /// macOS builds hold links inside their frameworks; Unix recreates them.
+    #[cfg(unix)]
     #[test]
     fn unpacks_with_modes_and_links() {
         let dir = scratch("unpack");
@@ -346,6 +356,22 @@ mod tests {
             check(&out, "chrome-linux64/missing").unwrap_err(),
             "Chrome for Testing's zip has no chrome-linux64/missing."
         );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Windows builds have no links: one in the zip is refused, not written as a file.
+    #[cfg(windows)]
+    #[test]
+    fn refuses_links_on_windows() {
+        let dir = scratch("windows-link");
+        let zip = dir.join("chrome.zip");
+        zip_of(
+            &zip,
+            &[("chrome-win64/chrome.exe", 0o755, b"MZ")],
+            &[("chrome-win64/Current", "A")],
+        );
+        let error = unpack(&zip, &dir.join("out")).unwrap_err();
+        assert!(error.contains("cannot unpack"), "{error}");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

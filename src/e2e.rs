@@ -520,6 +520,8 @@ scenario!(
     |site| {
         let mut b = test_browser(Setup::default());
         call(&mut b, "grant_site", json!({ "site": "site.test" })).await;
+        // The browser starts (and downloads, the first time) before the clock does.
+        b.page().await.unwrap();
         let started = Instant::now();
         let text = act(
             &mut b,
