@@ -3,10 +3,10 @@
 Written 2026-12-04, after porting burrow, pounce, kit and perch. It records
 what was researched and decided before the port. Built in 2.0.0 (2026-12-11)
 as planned, except: the answers were compared with the TypeScript build by
-running both on the same pages instead of recording transcripts. The Windows
-pipe (`--remote-debugging-pipe` with `--remote-debugging-io-pipes`) is written
-but untested until CI's Windows tests pass. Attaching to an open browser
-(below) is not built yet.
+running both on the same pages instead of recording transcripts. The pipe
+works on Linux, macOS and Windows (`--remote-debugging-pipe` with
+`--remote-debugging-io-pipes` there): CI runs the browser tests on all three.
+Attaching to an open browser (below) is not built yet.
 
 ## Why
 

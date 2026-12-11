@@ -4,7 +4,7 @@ Versions follow [Semantic Versioning](https://semver.org/). The version lives in
 `Cargo.toml` and is reported by `prowl --version` and to MCP clients in the
 server handshake.
 
-## Unreleased
+## 2.0.0 — 2026-12-11
 
 prowl 2.0.0 is a Rust rewrite with the same six tools, parameters, settings
 and answers.
