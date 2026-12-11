@@ -1,5 +1,38 @@
 # Changelog
 
+Versions follow [Semantic Versioning](https://semver.org/). The version lives in
+`Cargo.toml` and is reported by `prowl --version` and to MCP clients in the
+server handshake.
+
+## Unreleased
+
+prowl 2.0.0 is a Rust rewrite with the same six tools, parameters, settings
+and answers.
+
+- **One program, no Node.js.** Installed with `install.sh` / `install.ps1`,
+  as a Claude Desktop bundle (`prowl.mcpb`), from the GitHub release, or with
+  `cargo install prowl-mcp`. About 5 MB of memory besides the browser (1.x:
+  150 MB). The npm package `@redfoxxo/prowl` stays at 1.x.
+- **Chrome for Testing 159.0.8154.59** instead of Playwright's Chromium,
+  downloaded on first use (or `prowl install`) into `~/.prowl`, checked
+  against a SHA-256 written in prowl. One build serves the hidden and the
+  shown window. The Playwright browsers in `~/.cache/ms-playwright` are no
+  longer used.
+- **The guard is one mechanism:** every new tab and iframe starts paused, and
+  its document requests are intercepted before it runs, so first loads,
+  redirect hops and popups are checked the same way. New tabs no longer load
+  twice.
+- New setting `PROWL_HOME` (default `~/.prowl`): the folder for the browser
+  and the default profile and downloads folders.
+- Wording that changed: a failed `exec_script` says `The script failed:
+  Error: …` without `page.evaluate:`; `wait` for text that never appears says
+  `"…" did not appear within N ms`; a step whose element stays hidden,
+  moving or covered says which (`Timeout 5000ms exceeded: e12 is covered by
+  <div class="overlay">`); `select` without a matching option fails at once
+  with `no option "…"`; console arguments that are BigInts and elements read
+  as `5n` and `body` instead of `undefined` and `JSHandle@node`.
+- The browser's own favicon request is no longer listed as a failed request.
+
 ## 1.0.0 (2026-11-05)
 
 - Tools: `read_page`, `read_logs`, `read_screenshot`, `act_page`,

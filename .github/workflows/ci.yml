@@ -1,0 +1,85 @@
+name: ci
+
+on:
+  push:
+    branches: [main, stable]
+  pull_request:
+  workflow_dispatch:
+  # The release workflow runs these checks on the tagged commit before it builds anything.
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  # The tests start a real headless Chrome for Testing on every system the release ships for.
+  # prowl downloads it into PROWL_HOME on first use (209 MB); the cache keeps it between runs
+  # until src/fetch.rs, which names the version, changes.
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    env:
+      PROWL_HOME: ${{ github.workspace }}/../prowl-home
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/cache@v6
+        with:
+          path: ${{ github.workspace }}/../prowl-home/chrome-*
+          key: chrome-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('src/fetch.rs') }}
+      - run: rustup toolchain install stable --profile minimal --component rustfmt,clippy && rustup default stable
+      - if: runner.os == 'Linux'
+        run: cargo fmt --check
+      - if: runner.os == 'Linux'
+        run: cargo clippy --all-targets --locked -- -D warnings
+      - run: cargo test --locked
+
+  # install.sh and install.ps1 against the latest release, twice: the second run is an update.
+  # The default folders and the PROWL_* settings are a contract with the Mamami installer.
+  install-scripts:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+      # Skipped until the first Rust release exists: until then the latest release is a
+      # TypeScript one (npm only) without prowl-linux-x64, and the scripts would have nothing to download.
+      # Remove this step and the `if`s on it once v2.0.0 is out.
+      - id: release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh release view --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name' 2> /dev/null | grep -qx prowl-linux-x64; then
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::notice::No release with prowl-linux-x64 yet: the install scripts are not tested."
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+          fi
+      - if: runner.os == 'Linux'
+        run: shellcheck install.sh mcpb/*.sh
+      - if: runner.os != 'Windows' && steps.release.outputs.ready == 'true'
+        run: |
+          sh install.sh
+          sh install.sh
+          # Some runner images already have ~/.local/bin on PATH; then the profile is left alone.
+          case ":$PATH:" in *":$HOME/.local/bin:"*) ;; *) grep -qF "$HOME/.local/bin" "$HOME/.profile" ;; esac
+          "$HOME/.local/bin/prowl" --version | grep -E '^prowl [0-9]+\.[0-9]+\.[0-9]+$'
+          # The scripts download the browser too, so the first tool call does not wait.
+          ls "$HOME"/.prowl/chrome-*/
+      # Windows PowerShell 5.1, as `irm … | iex` runs on a stock Windows.
+      - if: runner.os == 'Windows' && steps.release.outputs.ready == 'true'
+        shell: powershell
+        run: |
+          Get-Content -Raw install.ps1 | Invoke-Expression
+          Get-Content -Raw install.ps1 | Invoke-Expression
+          $dir = Join-Path $env:LOCALAPPDATA 'Programs\prowl'
+          if (-not ([Environment]::GetEnvironmentVariable('Path', 'User') -split ';' -contains $dir)) { throw 'not on the user PATH' }
+          $version = & (Join-Path $dir 'prowl.exe') --version
+          if ($version -notmatch '^prowl \d+\.\d+\.\d+$') { throw "unexpected: $version" }
+          $version
+          if (-not (Test-Path (Join-Path $env:USERPROFILE '.prowl\chrome-*'))) { throw 'the browser was not downloaded' }

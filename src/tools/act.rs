@@ -1,0 +1,669 @@
+//! act_page: steps in order, stopping at the first that fails, answered with what changed.
+
+use std::time::Duration;
+
+use serde_json::{Value, json};
+use tokio::time::Instant;
+
+use super::args::Args;
+use super::{ToolResult, UNTRUSTED, element_ref, failure, header, snapshot, text};
+use crate::browser::{Browser, INPAGE, REF_ATTR, error_text};
+use crate::format::{diff_lines, paginate};
+use crate::sites::{has_scheme, is_local_host};
+use crate::{js, keys};
+
+pub const DESCRIPTION: &str = "Run steps in the browser, in order, stopping at the first that fails: goto url, click/fill/type/press/select/check/uncheck/hover/upload/scroll ref, wait for text or ms, back, forward, reload, tab index, close_tab, dialog (how to answer the next confirm or prompt; they are dismissed otherwise), show/hide the browser window (show it so the user signs in to a service themselves instead of giving you their password). Local sites (localhost, 127.0.0.1) open freely; any other site only after grant_site. Answers with what changed on the page (or the new page after a navigation), new console errors, failed requests and downloads.";
+
+const ACTIONS: [&str; 20] = [
+    "goto",
+    "click",
+    "fill",
+    "type",
+    "press",
+    "select",
+    "check",
+    "uncheck",
+    "hover",
+    "upload",
+    "scroll",
+    "wait",
+    "back",
+    "forward",
+    "reload",
+    "tab",
+    "close_tab",
+    "dialog",
+    "show",
+    "hide",
+];
+
+/// Budget for the page printed after a navigation; read_page pages through the rest.
+const NAV_CHARS: usize = 6_000;
+/// Changes are listed up to this size; beyond it the answer says to read the page.
+const DIFF_CHARS: usize = 4_000;
+/// How long an element may take to become ready for a step, as Playwright's default.
+const TIMEOUT: Duration = Duration::from_secs(5);
+
+pub fn step_schema() -> Value {
+    json!({ "type": "object", "properties": {
+        "do": { "type": "string", "enum": ACTIONS },
+        "ref": { "description": "Element ref from read_page", "type": "string", "pattern": "^e\\d+$" },
+        "url": { "description": "goto", "type": "string" },
+        "value": { "description": "fill/type: text · select: option label or value · press: key, e.g. Enter, Control+A · wait: text to appear · scroll: up, down, top, bottom · dialog: prompt answer", "type": "string" },
+        "files": { "description": "upload: local file paths", "type": "array", "items": { "type": "string" } },
+        "ms": { "description": "wait: milliseconds, or the timeout for value", "type": "integer", "minimum": 0, "maximum": 30000 },
+        "index": { "description": "tab: tab number", "type": "integer", "minimum": 0 },
+        "accept": { "description": "dialog: accept (true) or dismiss the next dialog", "type": "boolean" },
+        "double": { "description": "click: double click", "type": "boolean" },
+    }, "required": ["do"] })
+}
+
+pub struct Step {
+    action: &'static str,
+    element: Option<String>,
+    url: Option<String>,
+    value: Option<String>,
+    files: Option<Vec<String>>,
+    ms: Option<u64>,
+    index: Option<usize>,
+    accept: Option<bool>,
+    double: bool,
+}
+
+pub fn parse(args: &Args) -> Result<Vec<Step>, String> {
+    args.only(&["steps"])?;
+    let list = args
+        .required("steps")?
+        .as_array()
+        .ok_or_else(|| "steps: expected an array".to_string())?;
+    if list.is_empty() {
+        return Err("steps: needs at least 1 step".into());
+    }
+    if list.len() > 30 {
+        return Err("steps: at most 30 steps".into());
+    }
+    let mut steps = Vec::with_capacity(list.len());
+    for (i, item) in list.iter().enumerate() {
+        let Some(map) = item.as_object() else {
+            return Err(format!("steps.{i}: expected an object"));
+        };
+        let step = Args::at(map, format!("steps.{i}"));
+        step.only(&[
+            "do", "ref", "url", "value", "files", "ms", "index", "accept", "double",
+        ])?;
+        step.required("do")?;
+        let files = match step.get("files") {
+            None => None,
+            Some(files) => {
+                let wrong = || format!("{}: expected a list of paths", step.name("files"));
+                let list = files.as_array().ok_or_else(wrong)?;
+                Some(
+                    list.iter()
+                        .map(|f| f.as_str().map(String::from).ok_or_else(wrong))
+                        .collect::<Result<Vec<_>, _>>()?,
+                )
+            }
+        };
+        steps.push(Step {
+            action: step.choice("do", &ACTIONS)?.unwrap_or("goto"),
+            element: element_ref(&step, "ref")?,
+            url: step.string("url")?.map(String::from),
+            value: step.string("value")?.map(String::from),
+            files,
+            ms: step.integer("ms", 0.0, 30_000.0)?.map(|n| n as u64),
+            index: step.integer("index", 0.0, f64::MAX)?.map(|n| n as usize),
+            accept: step.boolean("accept")?,
+            double: step.boolean("double")?.unwrap_or(false),
+        });
+    }
+    Ok(steps)
+}
+
+/// A URL to open: scheme added when missing (http for local hosts, https otherwise).
+fn target(url: &str) -> String {
+    // "localhost:4200" has no scheme; "about:blank" and "https://…" do.
+    let lower = url.to_lowercase();
+    let schemes = [
+        "about:",
+        "data:",
+        "blob:",
+        "file:",
+        "javascript:",
+        "chrome:",
+    ];
+    if has_scheme(url) || schemes.iter().any(|s| lower.starts_with(s)) {
+        return url.to_string();
+    }
+    let host = lower.split(['/', ':', '?', '#']).next().unwrap_or("");
+    let ip = host.split('.').count() == 4
+        && host
+            .split('.')
+            .all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()));
+    let scheme = if is_local_host(host) || ip {
+        "http"
+    } else {
+        "https"
+    };
+    format!("{scheme}://{url}")
+}
+
+fn need<T: Clone>(value: &Option<T>, what: &str) -> Result<T, String> {
+    value.clone().ok_or_else(|| format!("needs {what}"))
+}
+
+fn gone(r: &str) -> String {
+    format!("{r} is not on the page any more; call read_page for fresh refs")
+}
+
+/// Turns what an in-page helper answered into an error, when it says one.
+fn refused(answer: &Value, r: &str) -> Result<(), String> {
+    if answer.get("gone").is_some() {
+        return Err(gone(r));
+    }
+    if answer.get("disabled").is_some() {
+        return Err(format!(
+            "{r} is disabled; check what the page needs first (read_page)"
+        ));
+    }
+    if let Some(error) = answer.get("error").and_then(Value::as_str) {
+        return Err(format!("{r} {error}"));
+    }
+    Ok(())
+}
+
+/// Asks an in-page helper until it is ready (no `retry`), up to the step timeout.
+async fn until_ready(
+    browser: &Browser,
+    page: &str,
+    function: &str,
+    args: &[Value],
+    r: &str,
+) -> Result<Value, String> {
+    let deadline = Instant::now() + TIMEOUT;
+    let mut delays = [0u64, 20, 100, 100].into_iter();
+    loop {
+        let answer = browser.inpage(page, function, args).await?;
+        refused(&answer, r)?;
+        let Some(why) = answer.get("retry").and_then(Value::as_str) else {
+            return Ok(answer);
+        };
+        if Instant::now() >= deadline {
+            return Err(format!(
+                "Timeout {}ms exceeded: {r} {why}",
+                TIMEOUT.as_millis()
+            ));
+        }
+        let pause = Duration::from_millis(delays.next().unwrap_or(500));
+        tokio::time::sleep(pause.min(deadline - Instant::now())).await;
+    }
+}
+
+/// The middle of an element that is visible, still and (with `hit`) not covered.
+async fn point(
+    browser: &Browser,
+    page: &str,
+    r: &str,
+    action: &str,
+    hit: bool,
+) -> Result<(f64, f64), String> {
+    let answer = until_ready(
+        browser,
+        page,
+        "point",
+        &[json!(REF_ATTR), json!(r), json!(action), json!(hit)],
+        r,
+    )
+    .await?;
+    let at = |k: &str| answer.get(k).and_then(Value::as_f64).unwrap_or(0.0);
+    Ok((at("x"), at("y")))
+}
+
+async fn mouse(
+    browser: &Browser,
+    page: &str,
+    kind: &str,
+    x: f64,
+    y: f64,
+    count: u32,
+) -> Result<(), String> {
+    let mut params = json!({ "type": kind, "x": x, "y": y });
+    if kind != "mouseMoved" {
+        params["button"] = json!("left");
+        params["buttons"] = json!(if kind == "mousePressed" { 1 } else { 0 });
+        params["clickCount"] = json!(count);
+    }
+    browser
+        .call(page, "Input.dispatchMouseEvent", params)
+        .await
+        .map(|_| ())
+}
+
+async fn click(browser: &Browser, page: &str, r: &str, double: bool) -> Result<(), String> {
+    let (x, y) = point(browser, page, r, "click", true).await?;
+    mouse(browser, page, "mouseMoved", x, y, 0).await?;
+    for count in 1..=if double { 2 } else { 1 } {
+        mouse(browser, page, "mousePressed", x, y, count).await?;
+        mouse(browser, page, "mouseReleased", x, y, count).await?;
+    }
+    Ok(())
+}
+
+/// A key or combination such as "Enter" or "Control+A", as Playwright presses it.
+async fn press(browser: &Browser, page: &str, combo: &str) -> Result<(), String> {
+    let names = keys::split(combo)?;
+    let mut held = 0;
+    for name in &names {
+        let d = keys::describe(name, held)?;
+        if let Some(bit) = keys::modifier(&d.key) {
+            held |= bit;
+        }
+        let params = json!({
+            "type": if d.text.is_empty() { "rawKeyDown" } else { "keyDown" },
+            "modifiers": held,
+            "windowsVirtualKeyCode": d.key_code,
+            "code": d.code,
+            "key": d.key,
+            "text": d.text,
+            "unmodifiedText": d.text,
+            "autoRepeat": false,
+            "location": d.location,
+            "isKeypad": d.location == keys::KEYPAD_LOCATION,
+            "commands": keys::commands(held, d.code),
+        });
+        browser.call(page, "Input.dispatchKeyEvent", params).await?;
+    }
+    for name in names.iter().rev() {
+        let d = keys::describe(name, held)?;
+        if let Some(bit) = keys::modifier(&d.key) {
+            held &= !bit;
+        }
+        let params = json!({
+            "type": "keyUp",
+            "modifiers": held,
+            "key": d.key,
+            "windowsVirtualKeyCode": d.key_code,
+            "code": d.code,
+            "location": d.location,
+            "isKeypad": d.location == keys::KEYPAD_LOCATION,
+        });
+        browser.call(page, "Input.dispatchKeyEvent", params).await?;
+    }
+    Ok(())
+}
+
+/// Types text into the focused element: a key press per character of the US layout, the
+/// others inserted as text.
+async fn type_text(browser: &Browser, page: &str, value: &str) -> Result<(), String> {
+    for c in value.chars() {
+        if keys::typable(c) {
+            press(browser, page, &c.to_string()).await?;
+        } else {
+            browser
+                .call(page, "Input.insertText", json!({ "text": c.to_string() }))
+                .await?;
+        }
+    }
+    Ok(())
+}
+
+async fn focus(browser: &Browser, page: &str, r: &str) -> Result<(), String> {
+    let answer = browser
+        .inpage(page, "focus", &[json!(REF_ATTR), json!(r)])
+        .await?;
+    refused(&answer, r)
+}
+
+async fn set_checked(browser: &Browser, page: &str, r: &str, want: bool) -> Result<(), String> {
+    let state = |answer: Value| -> Result<bool, String> {
+        refused(&answer, r)?;
+        answer
+            .get("checked")
+            .and_then(Value::as_bool)
+            .ok_or_else(|| format!("{r} is not a checkbox or radio button"))
+    };
+    let args = [json!(REF_ATTR), json!(r)];
+    if state(browser.inpage(page, "checked", &args).await?)? == want {
+        return Ok(());
+    }
+    click(browser, page, r, false).await?;
+    if state(browser.inpage(page, "checked", &args).await?)? != want {
+        return Err(format!("{r} did not change when clicked"));
+    }
+    Ok(())
+}
+
+async fn upload(browser: &Browser, page: &str, r: &str, files: &[String]) -> Result<(), String> {
+    let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
+    let mut paths = Vec::with_capacity(files.len());
+    for file in files {
+        let path = cwd.join(file);
+        if !path.is_file() {
+            return Err(format!("no file {}", path.display()));
+        }
+        paths.push(path.display().to_string());
+    }
+    let found = browser
+        .call(
+            page,
+            "Runtime.evaluate",
+            json!({ "expression": format!("({INPAGE}).find({}, {})", json!(REF_ATTR), json!(r)) }),
+        )
+        .await?;
+    let Some(object) = found.pointer("/result/objectId").and_then(Value::as_str) else {
+        return Err(gone(r));
+    };
+    let kind = browser
+        .call(
+            page,
+            "Runtime.callFunctionOn",
+            json!({
+                "objectId": object,
+                "functionDeclaration": format!("function () {{ return ({INPAGE}).fileInput(this) }}"),
+                "returnByValue": true,
+            }),
+        )
+        .await?;
+    let kind = kind
+        .pointer("/result/value")
+        .cloned()
+        .unwrap_or(Value::Null);
+    refused(&kind, r)?;
+    if kind.get("multiple").and_then(Value::as_bool) == Some(false) && paths.len() > 1 {
+        return Err(format!("{r} takes one file"));
+    }
+    browser
+        .call(
+            page,
+            "DOM.setFileInputFiles",
+            json!({ "files": paths, "objectId": object }),
+        )
+        .await
+        .map(|_| ())
+}
+
+async fn wait_for_text(browser: &Browser, page: &str, value: &str, ms: u64) -> Result<(), String> {
+    let deadline = Instant::now() + Duration::from_millis(ms);
+    loop {
+        // A navigation can replace the document between two looks: look again.
+        if let Ok(Value::Bool(true)) = browser.inpage(page, "hasText", &[json!(value)]).await {
+            return Ok(());
+        }
+        if Instant::now() >= deadline {
+            return Err(format!("\"{value}\" did not appear within {ms} ms"));
+        }
+        tokio::time::sleep(Duration::from_millis(100).min(deadline - Instant::now())).await;
+    }
+}
+
+/// Runs one step; a short note for the answer, if any.
+async fn run_step(browser: &mut Browser, page: &str, s: &Step) -> Result<Option<String>, String> {
+    let element = || {
+        s.element
+            .clone()
+            .ok_or_else(|| format!("{} needs ref", s.action))
+    };
+    match s.action {
+        "goto" => {
+            let url = target(&need(&s.url, "url")?);
+            let refusal = browser.shared.sites.read().unwrap().check(&url).err();
+            if let Some(refusal) = refusal {
+                return Err(match refusal.host {
+                    Some(host) => format!(
+                        "{}. Ask the user whether to open {host}; only if they agree, call grant_site with \"{host}\" and retry",
+                        refusal.reason
+                    ),
+                    None => refusal.reason,
+                });
+            }
+            browser.goto(page, &url).await?;
+        }
+        "click" => click(browser, page, &element()?, s.double).await?,
+        "fill" => {
+            let r = element()?;
+            let value = need(&s.value, "value")?;
+            let ready = until_ready(
+                browser,
+                page,
+                "fill",
+                &[json!(REF_ATTR), json!(r), json!(value)],
+                &r,
+            )
+            .await?;
+            if ready.get("insert").is_some() {
+                if value.is_empty() {
+                    press(browser, page, "Delete").await?;
+                } else {
+                    browser
+                        .call(page, "Input.insertText", json!({ "text": value }))
+                        .await?;
+                }
+            }
+        }
+        "type" => {
+            let value = need(&s.value, "value")?;
+            if let Some(r) = &s.element {
+                focus(browser, page, r).await?;
+            }
+            type_text(browser, page, &value).await?;
+        }
+        "press" => {
+            let key = need(&s.value, "value (a key)")?;
+            if let Some(r) = &s.element {
+                focus(browser, page, r).await?;
+            }
+            press(browser, page, &key).await?;
+        }
+        "select" => {
+            let r = element()?;
+            let value = need(&s.value, "value")?;
+            let answer = browser
+                .inpage(page, "select", &[json!(REF_ATTR), json!(r), json!(value)])
+                .await?;
+            refused(&answer, &r)?;
+            if answer.get("missing").is_some() {
+                return Err(format!("no option \"{value}\""));
+            }
+        }
+        "check" | "uncheck" => set_checked(browser, page, &element()?, s.action == "check").await?,
+        "hover" => {
+            let r = element()?;
+            let (x, y) = point(browser, page, &r, "hover", true).await?;
+            mouse(browser, page, "mouseMoved", x, y, 0).await?;
+        }
+        "upload" => upload(browser, page, &element()?, &need(&s.files, "files")?).await?,
+        "scroll" => {
+            if let Some(r) = &s.element {
+                let answer = browser
+                    .inpage(page, "scrollTo", &[json!(REF_ATTR), json!(r)])
+                    .await?;
+                refused(&answer, r)?;
+                return Ok(None);
+            }
+            let where_ = s.value.clone().unwrap_or_else(|| "down".into());
+            if !["up", "down", "top", "bottom"].contains(&where_.as_str()) {
+                return Err("value must be up, down, top or bottom".into());
+            }
+            browser.inpage(page, "scrollPage", &[json!(where_)]).await?;
+        }
+        "wait" => match &s.value {
+            Some(value) => {
+                wait_for_text(
+                    browser,
+                    page,
+                    value,
+                    s.ms.unwrap_or(TIMEOUT.as_millis() as u64),
+                )
+                .await?
+            }
+            None => tokio::time::sleep(Duration::from_millis(need(&s.ms, "value or ms")?)).await,
+        },
+        "back" => {
+            if !browser.history(page, -1).await? {
+                return Ok(Some("no earlier page".into()));
+            }
+        }
+        "forward" => {
+            if !browser.history(page, 1).await? {
+                return Ok(Some("no later page".into()));
+            }
+        }
+        "reload" => browser.reload(page).await?,
+        "tab" => browser.switch_to(need(&s.index, "index")?)?,
+        "close_tab" => browser.close_tab(page).await?,
+        "dialog" => browser.answer_next_dialog(s.accept.unwrap_or(true), s.value.clone()),
+        "show" | "hide" => {
+            browser.set_headed(s.action == "show").await?;
+            if s.action == "show" {
+                return Ok(Some(
+                    "the browser window is open; the user can sign in or look there, then tell you when done".into(),
+                ));
+            }
+        }
+        _ => unreachable!("parse accepts only ACTIONS"),
+    }
+    Ok(None)
+}
+
+fn label(s: &Step) -> String {
+    let short = |v: &str| js::slice_units(v, 40).to_string();
+    let detail = if let Some(url) = &s.url {
+        url.clone()
+    } else if let Some(r) = &s.element {
+        match &s.value {
+            Some(v) => format!("{r} \"{}\"", short(v)),
+            None => r.clone(),
+        }
+    } else if let Some(v) = &s.value {
+        format!("\"{}\"", short(v))
+    } else if let Some(index) = s.index {
+        index.to_string()
+    } else if let Some(ms) = s.ms {
+        ms.to_string()
+    } else {
+        String::new()
+    };
+    if detail.is_empty() {
+        s.action.to_string()
+    } else {
+        format!("{} {detail}", s.action)
+    }
+}
+
+pub async fn run(browser: &mut Browser, steps: Vec<Step>) -> ToolResult {
+    let start = browser.seq();
+    let mut page = match browser.page().await {
+        Ok(page) => page,
+        Err(e) => return failure(error_text(&e)),
+    };
+    let allowed = |browser: &Browser, page: &str| {
+        browser
+            .shared
+            .sites
+            .read()
+            .unwrap()
+            .allows(&browser.url(page))
+    };
+    let before = if allowed(browser, &page) {
+        snapshot(browser, &page, None)
+            .await
+            .ok()
+            .flatten()
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    let start_url = browser.url(&page);
+    let start_page = page.clone();
+    let mut results = Vec::new();
+    for (i, s) in steps.iter().enumerate() {
+        match run_step(browser, &page, s).await {
+            Ok(note) => results.push(format!(
+                "✓ {}{}",
+                label(s),
+                note.map(|n| format!(": {n}")).unwrap_or_default()
+            )),
+            Err(error) => {
+                results.push(format!("✗ {}: {}", label(s), error_text(&error)));
+                if i < steps.len() - 1 {
+                    results.push(format!("({} later steps not run)", steps.len() - 1 - i));
+                }
+                break;
+            }
+        }
+        page = match browser.page().await {
+            Ok(page) => page,
+            Err(e) => return failure(error_text(&e)),
+        };
+        browser.settle(&page, TIMEOUT).await;
+    }
+    page = match browser.page().await {
+        Ok(page) => page,
+        Err(e) => return failure(error_text(&e)),
+    };
+    browser.settle(&page, TIMEOUT).await;
+
+    let mut out = vec![header(browser, &page).await];
+    out.extend(results);
+    out.extend(
+        browser
+            .events_since(start)
+            .into_iter()
+            .map(|e| format!("! {e}")),
+    );
+    let problems = browser.problems_since(start);
+    if !problems.is_empty() {
+        out.push(format!("problems ({}):", problems.len()));
+        out.extend(problems.iter().take(20).map(|p| format!("- {p}")));
+        if problems.len() > 20 {
+            out.push(format!("- … {} more: read_logs", problems.len() - 20));
+        }
+    }
+    if !allowed(browser, &page) {
+        return text(out.join("\n"));
+    }
+    let Ok(Some(after)) = snapshot(browser, &page, None).await else {
+        out.push("(the page could not be read; call read_page)".into());
+        return text(out.join("\n"));
+    };
+    out.push(UNTRUSTED.into());
+    if page != start_page || browser.url(&page) != start_url {
+        out.push("page:".into());
+        out.push(paginate(&after, 0, NAV_CHARS, "read_page offset="));
+        return text(out.join("\n"));
+    }
+    let (added, removed) = diff_lines(&before, &after);
+    let changes: Vec<String> = removed
+        .iter()
+        .map(|l| format!("- {l}"))
+        .chain(added.iter().map(|l| format!("+ {l}")))
+        .collect();
+    let size: usize = changes.iter().map(|l| js::units(l) + 1).sum();
+    if changes.is_empty() {
+        out.push("no visible change".into());
+    } else if size > DIFF_CHARS {
+        out.push(format!(
+            "the page changed a lot ({} lines added, {} removed): call read_page",
+            added.len(),
+            removed.len()
+        ));
+    } else {
+        out.push("changes:".into());
+        out.extend(changes);
+    }
+    text(out.join("\n"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn adds_the_scheme_a_typed_address_lacks() {
+        assert_eq!(target("localhost:4200/x"), "http://localhost:4200/x");
+        assert_eq!(target("127.0.0.1:8080"), "http://127.0.0.1:8080");
+        assert_eq!(target("10.0.0.5/app"), "http://10.0.0.5/app");
+        assert_eq!(target("github.com/RedFoxxo"), "https://github.com/RedFoxxo");
+        assert_eq!(target("https://a.test/"), "https://a.test/");
+        assert_eq!(target("about:blank"), "about:blank");
+    }
+}

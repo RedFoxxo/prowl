@@ -1,0 +1,51 @@
+{
+  "manifest_version": "0.3",
+  "name": "prowl",
+  "display_name": "prowl (browser)",
+  "version": "0.0.0",
+  "description": "Token-lean browser MCP server: test local apps freely, browse other sites only after the user allows them.",
+  "long_description": "prowl lets AI assistants use a web browser with small answers: pages read as compact text (headings, lists, table rows, controls with their state), steps such as goto, click, fill and type answered with what changed, console errors and failed requests, and pictures only on demand and size-capped. Local apps (`localhost`, `127.0.0.1`, `*.localhost`, `::1`) open freely; any other site opens only after the assistant calls `grant_site` and you approve it, and the check runs inside the browser before any request is sent. You sign in yourself: the browser window can be shown so you type your own password. prowl drives its own copy of [Chrome for Testing](https://googlechromelabs.github.io/chrome-for-testing/), one checked version it downloads on first use (about 200 MB, once), with its own profile, never your personal browser.",
+  "author": {
+    "name": "RedFoxxo",
+    "url": "https://github.com/RedFoxxo"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/RedFoxxo/prowl.git"
+  },
+  "homepage": "https://github.com/RedFoxxo/prowl",
+  "documentation": "https://github.com/RedFoxxo/prowl#readme",
+  "support": "https://github.com/RedFoxxo/prowl/issues",
+  "server": {
+    "type": "binary",
+    "entry_point": "server/prowl-linux-x64",
+    "mcp_config": {
+      "command": "/bin/sh",
+      "args": [
+        "${__dirname}/server/launch.sh"
+      ],
+      "platform_overrides": {
+        "win32": {
+          "command": "${__dirname}/server/prowl.exe",
+          "args": []
+        }
+      }
+    }
+  },
+  "tools": [],
+  "keywords": [
+    "browser",
+    "testing",
+    "chrome",
+    "automation",
+    "mcp"
+  ],
+  "license": "MIT",
+  "compatibility": {
+    "platforms": [
+      "darwin",
+      "win32",
+      "linux"
+    ]
+  }
+}

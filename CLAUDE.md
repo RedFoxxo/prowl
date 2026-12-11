@@ -4,12 +4,19 @@ Guidance for working in this repository.
 
 ## What this is
 
-**prowl** is a browser MCP server (stdio) on Playwright's Chromium. It lets an
-assistant test local apps and, only with the user's consent, browse other
-sites, while keeping the assistant's context small.
+**prowl** is a browser MCP server (stdio). It lets an assistant test local
+apps and, only with the user's consent, browse other sites, while keeping the
+assistant's context small.
 
 prowl is generic: it must not mention or depend on any other plugin, tool or
 company workflow.
+
+Status: version 2.0.0, the Rust rewrite of the TypeScript 1.0.0 (Playwright)
+with the same tools and answers. Released as one executable (GitHub Release
+binaries, install scripts, Claude Desktop bundle, crates.io `prowl-mcp`);
+clients run `prowl`. The browser is not part of prowl: it downloads one
+checked Chrome for Testing build on first use. `docs/rust-port-plan.md`
+records the port's research and what is still open (attach mode).
 
 ## The consent rule
 
@@ -19,19 +26,16 @@ This is the reason prowl exists. Every change must keep it:
   and `PROWL_ALLOW` sites open freely. Any other site opens only after
   `grant_site`, for the rest of the session; nothing is remembered on disk.
 - The check is in the browser, before any request leaves it, for pages and
-  iframes alike:
-  - `context.route` aborts every navigation (top level or iframe) to a site
-    that isn't allowed: links, popups, `location =` from scripts.
-  - `route` never sees redirect hops, so `Browser.#guardRedirects` also
-    intercepts each tab's document requests through CDP (`Fetch`, request
-    stage) and fails hops to such a site.
-  - That CDP guard starts a moment after a tab exists. Until it is on, `route`
-    holds the tab's first load (aborted with an error page, so the tab still
-    appears) and `#openTab` makes it again once the guard is on. A tab left
-    showing only a blocked page is closed.
-  - `framenavigated` sends a page that got there anyway to `about:blank`, and
-    `act_page` refuses `goto` before loading.
-  - Tests check the fixture server never got a request for a blocked host.
+  iframes alike. The browser session and every tab and iframe session
+  auto-attach new targets paused (`waitForDebuggerOnStart`, flat sessions).
+  Each new target gets `Fetch.enable` for its `Document` requests before
+  `Runtime.runIfWaitingForDebugger`, so its first load, every redirect hop and
+  every later navigation pauses in `Fetch.requestPaused` and is continued or
+  failed (`BlockedByClient`). A popup's tab that only ever tried to show a
+  blocked page is closed again.
+- `Page.frameNavigated` sends a page that got there anyway to `about:blank`,
+  and `act_page` refuses `goto` before loading.
+- Tests check the fixture server never got a request for a blocked host.
 - One process per profile: `prowl.lock` in the profile folder holds the pid.
   A second session runs in memory and says so; a lock whose process is gone
   is taken over.
@@ -40,57 +44,81 @@ This is the reason prowl exists. Every change must keep it:
 - Non-web schemes (`file:`, `data:`, `chrome:` …) are never opened.
 - Subresources (images, scripts, XHR) are not gated, otherwise sites break;
   `exec_script` is not gated either, so it is denied by default.
-- Close tabs with `Browser.closeTab`: it detaches the tab's CDP session
-  first, otherwise closing a tab with interception on takes ~10 s.
+- No debugging port: Chrome talks over the pipe only (`--remote-debugging-pipe`
+  on fds 3 and 4, `--remote-debugging-io-pipes` with inherited handles on
+  Windows).
 
-## Token budget rules
+## Rules every change keeps
 
-- **Few tools.** `tests/tools.test.ts` caps names, descriptions and schemas
-  at 8,000 characters.
-- **Text first.** Pages are lines (`src/browser/inpage.ts`), at most
-  `PAGE_CHARS` (12,000) characters per answer, then a `[more: …]` footer.
+- **Tool names, parameters and env vars are a contract** with clients'
+  approval rules: never rename or remove one in a 2.x release.
+  `tests/golden/tools.json` pins the tool list.
+- **Few tools.** A test in `src/tools/mod.rs` caps names, descriptions and
+  schemas at 8,000 characters.
+- **Text first.** Pages are lines (`src/inpage.js`), at most `PAGE_CHARS`
+  (12,000) characters per answer, then a `[more: …]` footer.
 - **Changes, not pages.** `act_page` answers with a line diff; the page is
   printed (6,000 characters) only after a navigation.
 - **Pictures last.** `read_screenshot` is the only tool returning an image,
   size-capped, with its token cost.
+- **The browser is pinned and checked.** `src/fetch.rs` names one Chrome for
+  Testing version and the SHA-256 of each system's zip; only move it forward
+  (a profile a newer Chrome opened cannot be opened by an older one).
 
 ## Stack
 
-- TypeScript (strict), ESM, Node `>=22.12`
-- `@modelcontextprotocol/sdk` (stdio), `zod`, `playwright-core`, `vitest`
-- No other runtime dependencies; ask before adding one. Versions are pinned
-  exactly. Bumping `playwright-core` changes the Chromium build: prowl
-  downloads the new one on first use.
+Rust (edition 2024, stable, 1.89 or newer): `tokio` (current-thread runtime),
+`serde`/`serde_json` (`preserve_order`), `reqwest` with rustls and ring (the
+browser download), `ring` (SHA-256), `zip`, `url`, `libc` (Unix) and
+`windows-sys` (Windows) for the pipe and the lock. No MCP SDK and no CDP
+crate: `src/mcp.rs` serves the protocol by hand and `src/cdp.rs` is a thin CDP
+client. Add a crate only for a concrete need these cannot meet.
 
-Before every commit run `npm run typecheck`, `npm test` and `npm run build`.
+The version lives only in `Cargo.toml`. Commands, moving to a new Chrome for
+Testing and releasing: `DEVELOPMENT.md`.
 
 ## Architecture
 
 ```
 src/
-  index.ts          `prowl` (stdio server) and `prowl install`
-  server.ts         tool registration; tier prefix check and MCP annotations
-  config.ts         PROWL_ALLOW, PROWL_HEADED, PROWL_PROFILE_DIR, PROWL_DOWNLOADS_DIR
-  browser/
-    sites.ts        which sites may open: local, always allowed, granted
-    session.ts      Browser: lazy launch, the guards, tabs, console and network log, dialogs, downloads, show/hide, settle
-    install.ts      Playwright's Chromium download (stdout kept clean for MCP)
-    inpage.ts       functions run inside the page: the snapshot walker and the mutation watch
-  format/page.ts    paging and the line diff
-  tools/            read.ts, act.ts, grant.ts (grant_site, exec_script), respond.ts, types.ts, index.ts
+  main.rs       `prowl` (stdio server; closes the browser on exit or SIGTERM), `prowl install`, --version, --help
+  mcp.rs        MCP over stdio by hand: initialize, ping, tools/list, tools/call; one call at a time
+  config.rs     PROWL_ALLOW, PROWL_HEADED, PROWL_PROFILE_DIR, PROWL_DOWNLOADS_DIR (defaults under PROWL_HOME)
+  sites.rs      which sites may open: local, always allowed, granted
+  fetch.rs      the pinned Chrome for Testing: version, SHA-256 per system, download and unpack into PROWL_HOME
+  process.rs    starting Chrome with the debugging pipe; the profile lock
+  cdp.rs        the CDP client: zero-terminated JSON over the pipe, answers by id, events with their session
+  browser.rs    Browser: lazy start, the guard, tabs, console and network log, dialogs, downloads,
+                show/hide (restart, carrying cookies and local storage in memory), navigation waits, settle
+  inpage.js     prowl's code in the page, one object: the snapshot walker, the mutation watch, element
+                checks for steps (visible, still, not covered), fill, select, text search
+  keys.rs       Playwright's US keyboard layout and key rules (Apache-2.0, notice in the file)
+  format.rs     paging and the line diff
+  js.rs         UTF-16 lengths and cuts, number text: where JavaScript and Rust differ
+  tools/        mod.rs (list, call, header, snapshot), args.rs, read.rs, act.rs, grant.rs (grant_site, exec_script)
+  e2e.rs        (test) the tools against real headless Chrome and a fixture site
+tests/golden/   tools.json, the released tools/list
 ```
 
-- `inpage.ts` functions are sent to the page as source text: each must be
-  self-contained (no imports, no outer variables).
+- `inpage.js` is one object expression sent with every call
+  (`(<file>).snapshot({...})`): every function must be self-contained, and
+  reach its siblings only through `this`.
 - Refs are a `data-prowl-ref` attribute, so an element keeps its ref while it
   lives; a re-rendered element gets a new one and old refs fail with a hint.
+- Steps on an element wait up to 5 s until it is visible, not moving and (for
+  clicks and hovers) not covered, then send CDP input events at its middle.
+  Keys follow Playwright's table and rules (`keys.rs`).
 - JavaScript dialogs are dismissed unless an `act_page` `dialog` step said to
   accept the next one. Alerts are accepted.
+- Answers keep the TypeScript build's text. Use `js.rs` for every length or
+  cut that reaches an answer (UTF-16 units, as JavaScript counted).
 
 ## Tests
 
-`tests/fixture.ts` serves a small site on 127.0.0.1 and starts headless
-Chromium with every host mapped to it, so `site.test` is "another site"
-without network access. Tests check what a user would notice: what an answer
-contains and leaves out, which pages load or are blocked, and what the page
-ends up showing.
+`cargo test` runs unit tests and `src/e2e.rs`: a small site on 127.0.0.1, and
+headless Chrome with every host mapped to it, so `site.test` is "another
+site" without network access. At most three browsers run at once. The tests
+use the pinned Chrome in `PROWL_HOME` and download it first when missing.
+Tests check what a user would notice: what an answer contains and leaves out,
+which pages load or are blocked, and what the page ends up showing. Bug fixes
+start with a failing test.

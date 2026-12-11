@@ -1,0 +1,43 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.RedFoxxo/prowl",
+  "title": "prowl (browser)",
+  "description": "Token-lean browser MCP server: test local apps freely, other sites only after the user allows them.",
+  "repository": {
+    "url": "https://github.com/RedFoxxo/prowl",
+    "source": "github"
+  },
+  "version": "0.0.0",
+  "packages": [
+    {
+      "registryType": "mcpb",
+      "identifier": "https://github.com/RedFoxxo/prowl/releases/download/v0.0.0/prowl.mcpb",
+      "fileSha256": "0000000000000000000000000000000000000000000000000000000000000000",
+      "transport": {
+        "type": "stdio"
+      },
+      "environmentVariables": [
+        {
+          "name": "PROWL_ALLOW",
+          "description": "Sites always allowed besides local ones, comma separated, e.g. a staging server"
+        },
+        {
+          "name": "PROWL_HEADED",
+          "description": "1 starts with the browser window shown"
+        },
+        {
+          "name": "PROWL_PROFILE_DIR",
+          "description": "Browser profile kept between sessions: logins, cookies (default <PROWL_HOME>/profile)"
+        },
+        {
+          "name": "PROWL_DOWNLOADS_DIR",
+          "description": "Where downloads are saved (default <PROWL_HOME>/downloads)"
+        },
+        {
+          "name": "PROWL_HOME",
+          "description": "Folder for the browser prowl downloads and its default profile and downloads folders (default ~/.prowl, on Windows %USERPROFILE%\\.prowl)"
+        }
+      ]
+    }
+  ]
+}

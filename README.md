@@ -1,27 +1,198 @@
-# prowl
+# prowl 🦊
 
-A token-lean browser [MCP](https://modelcontextprotocol.io) server. An AI
+[![CI](https://github.com/RedFoxxo/prowl/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/RedFoxxo/prowl/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/RedFoxxo/prowl)](https://github.com/RedFoxxo/prowl/releases/latest)
+[![MCP Registry](https://img.shields.io/badge/MCP_Registry-io.github.RedFoxxo%2Fprowl-blue)](https://registry.modelcontextprotocol.io/v0/servers?search=io.github.RedFoxxo/prowl)
+[![Platforms](https://img.shields.io/badge/platforms-Linux%20%7C%20Windows%20%7C%20macOS-lightgrey)](#-install)
+[![License: MIT](https://img.shields.io/github/license/RedFoxxo/prowl)](LICENSE)
+
+A token-lean browser [MCP](https://modelcontextprotocol.io) server. Your AI
 assistant tests your local apps freely, and opens any other site only after
 you allow it. Pages are read as compact text; pictures are available, but only
 on demand and size-capped.
 
-## What it does
+prowl drives its own copy of
+[Chrome for Testing](https://googlechromelabs.github.io/chrome-for-testing/)
+over the Chrome DevTools Protocol, through a pipe (no debugging port is
+opened). It is one small program: no Node.js, no Playwright.
 
-- **Local apps open freely**: `localhost`, `127.0.0.1`, `*.localhost` and
+Releases are listed in [CHANGELOG.md](CHANGELOG.md).
+
+## ✨ Why prowl
+
+- 🏠 **Local apps open freely:** `localhost`, `127.0.0.1`, `*.localhost` and
   `::1`, on any port.
-- **Every other site needs your yes**: the assistant must call `grant_site`,
-  which your client asks you to approve. The site and its subdomains then stay
-  allowed until the session ends. The check runs inside the browser before
-  any request is sent, for pages, iframes, links, redirects, popups and new
-  tabs alike.
-- **Small answers**: after an action you get what changed on the page (or the
-  new page after a navigation), plus new console errors, failed requests and
-  downloads, instead of the whole page again. A GitHub repository page is
+- 🛂 **Every other site needs your yes.** The assistant must call
+  `grant_site`, which your client asks you to approve. The site and its
+  subdomains then stay allowed until the session ends. The check runs inside
+  the browser before any request is sent, for pages, iframes, links,
+  redirects, popups and new tabs alike.
+- 🤏 **Small answers.** After an action you get what changed on the page (or
+  the new page after a navigation), plus new console errors, failed requests
+  and downloads, instead of the whole page again. A GitHub repository page is
   about 10K characters, against 25K for Playwright MCP's snapshot.
-- **You sign in yourself**: `act_page` `show` opens the browser window so you
-  can type your own password; `hide` puts it back in the background.
+- 🔑 **You sign in yourself.** `act_page` `show` opens the browser window so
+  you can type your own password; `hide` puts it back in the background.
+- 🪶 **One small program.** About 5 MB of memory besides the browser (the
+  Node.js prowl 1.x took 150 MB).
 
-## Tools
+## 🚀 Quick start
+
+1. 📦 **Install prowl:** Linux and macOS
+   `curl -fsSL https://raw.githubusercontent.com/RedFoxxo/prowl/main/install.sh | sh`,
+   Windows (PowerShell)
+   `irm https://raw.githubusercontent.com/RedFoxxo/prowl/main/install.ps1 | iex`.
+2. 🔌 **Connect your client** and **set the approval rules**: see
+   [Connect your client](#-connect-your-client). `grant_site` must ask you.
+3. Ask your assistant "open localhost:4200 and check the login form".
+
+## 📦 Install
+
+| Way | For |
+|---|---|
+| [Install script](#install-script) | Linux, macOS, Windows: the usual way |
+| [Claude Desktop bundle](#claude-desktop) | Claude Desktop, nothing else to install |
+| [By hand](#by-hand) | Downloading the file yourself |
+| [From source](#from-source-or-docker) | Rust users, or a Docker image |
+
+### Install script
+
+```sh
+# Linux and macOS
+curl -fsSL https://raw.githubusercontent.com/RedFoxxo/prowl/main/install.sh | sh
+```
+
+```powershell
+# Windows, in PowerShell
+irm https://raw.githubusercontent.com/RedFoxxo/prowl/main/install.ps1 | iex
+```
+
+The script downloads the file for your system from the
+[latest release](https://github.com/RedFoxxo/prowl/releases/latest), checks it
+against the release's `SHA256SUMS`, and installs `prowl` in `~/.local/bin`
+(Windows: `%LOCALAPPDATA%\Programs\prowl`). If that folder isn't on your
+`PATH`, it adds it: log out and back in (Windows: open a new terminal), then
+check with `prowl --version`.
+
+It then runs `prowl install`, which downloads
+[the browser](#-the-browser-prowl-downloads).
+
+🔄 **Update:** run the same line again.
+
+⚙️ **Options**, set for the script:
+
+| Variable | Effect |
+|---|---|
+| `PROWL_VERSION` | Install a given release, e.g. `PROWL_VERSION=2.0.0` |
+| `PROWL_INSTALL_DIR` | Install into another folder |
+| `PROWL_NO_MODIFY_PATH=1` | Leave your `PATH` alone |
+
+### Claude Desktop
+
+Download `prowl.mcpb` from the
+[latest release](https://github.com/RedFoxxo/prowl/releases/latest) and open
+it, or drag it into **Settings → Extensions**. Claude Desktop runs prowl from
+the bundle; the browser downloads on the first page.
+
+### By hand
+
+Download the file for your system from the
+[latest release](https://github.com/RedFoxxo/prowl/releases/latest) into a
+folder on your `PATH` and rename it to `prowl` (`prowl.exe` on Windows):
+
+| System | File |
+|---|---|
+| 🐧 Linux x64 | `prowl-linux-x64` |
+| 🐧 Linux arm64 | `prowl-linux-arm64` |
+| 🍎 macOS Apple silicon | `prowl-macos-arm64` |
+| 🍎 macOS Intel | `prowl-macos-x64` |
+| 🪟 Windows x64 | `prowl-windows-x64.exe` |
+
+On Linux and macOS, make it executable: `chmod +x prowl`. Then run
+`prowl install` once, or let the first page download the browser.
+
+### From source or Docker
+
+- 🦀 With Rust: `cargo install prowl-mcp --locked` (the crate is `prowl-mcp`;
+  the program is `prowl`), or
+  `cargo install --git https://github.com/RedFoxxo/prowl --tag v2.0.0 --locked`.
+- 🐳 Docker: `docker build -t prowl .` in a clone. The image lists the tools,
+  which is what MCP directories need; it is an Alpine image, where Chrome for
+  Testing does not run, so install prowl on the machine that browses.
+
+### 📥 The browser prowl downloads
+
+prowl names one version of Chrome for Testing and downloads it from Google's
+Chrome for Testing storage the first time it opens a page (or when you run
+`prowl install`). The zip is checked against a SHA-256 written in prowl
+before it is unpacked.
+
+| Browser | Download | Kept in |
+|---|---|---|
+| Chrome for Testing 159.0.8154.59 | about 210 MB | `~/.prowl/chrome-159.0.8154.59` (or `PROWL_HOME`) |
+
+A new prowl release may name a newer version; the old folder can then be
+deleted. On Linux, Chrome needs the usual desktop libraries (NSS, GTK and the
+like), which desktop distributions have.
+
+## ⚙️ Settings
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `PROWL_ALLOW` | none | Sites always allowed besides local ones, comma separated, e.g. a staging server |
+| `PROWL_HEADED` | off | `1` starts with the browser window shown |
+| `PROWL_PROFILE_DIR` | `~/.prowl/profile` | Browser profile kept between sessions (logins, cookies) |
+| `PROWL_DOWNLOADS_DIR` | `~/.prowl/downloads` | Where downloads are saved; a name already there gets ` (1)` |
+| `PROWL_HOME` | `~/.prowl` | prowl's folder: the browser, and the default profile and downloads folders |
+
+The profile is prowl's own, never your personal browser. If another prowl
+session is already using it, the new one runs in a fresh in-memory profile and
+says so. Without a screen (for example over SSH), `show` says so and the
+browser keeps running hidden.
+
+## 🔌 Connect your client
+
+### Claude Code
+
+```sh
+claude mcp add --scope user prowl -- prowl
+```
+
+Then the approval rules in `~/.claude/settings.json`. **`grant_site` must ask
+you**, otherwise the assistant can allow sites by itself:
+
+```json
+{
+  "permissions": {
+    "allow": ["mcp__prowl__read_*", "mcp__prowl__act_*"],
+    "ask": ["mcp__prowl__grant_*"],
+    "deny": ["mcp__prowl__exec_*"]
+  }
+}
+```
+
+### omp
+
+In `tools.approval`: allow `mcp__prowl_read_page`, `mcp__prowl_read_logs`,
+`mcp__prowl_read_screenshot` and `mcp__prowl_act_page`; set
+`mcp__prowl_grant_site: prompt` and `mcp__prowl_exec_script: deny`.
+
+### Other MCP clients
+
+Any client that starts local (stdio) servers works:
+
+```json
+{
+  "mcpServers": {
+    "prowl": { "command": "prowl" }
+  }
+}
+```
+
+Allow the `read_` and `act_` tools, ask before `grant_site`, deny
+`exec_script`.
+
+## 🧰 Tools
 
 | Tool | What it does |
 |---|---|
@@ -34,45 +205,10 @@ on demand and size-capped.
 
 Tool names start with their tier (`read_`, `act_`, `grant_`, `exec_`), so
 client approval rules can allow reading and acting, ask before `grant_site`
-and block `exec_script`.
+and block `exec_script`. The six tools cost about 5,300 characters of tool
+list on every request.
 
-## Setup
-
-1. Node.js 22.12 or newer.
-2. Add the server to your MCP client:
-
-   ```json
-   {
-     "mcpServers": {
-       "prowl": { "command": "npx", "args": ["-y", "@redfoxxo/prowl@1"] }
-     }
-   }
-   ```
-
-   The first time it opens a page, prowl downloads its Chromium (about
-   120 MB, once per machine). To do that ahead of time, run
-   `npx -y @redfoxxo/prowl@1 install`.
-3. Set the approval rules. **`grant_site` must ask you**, otherwise the
-   assistant can allow sites by itself:
-
-   | Client | Allow | Ask | Deny |
-   |---|---|---|---|
-   | Claude Code (`permissions` in settings) | `mcp__prowl__read_*`, `mcp__prowl__act_*` | `mcp__prowl__grant_*` | `mcp__prowl__exec_*` |
-   | omp (`tools.approval`) | `mcp__prowl_read_page`, `mcp__prowl_read_logs`, `mcp__prowl_read_screenshot`, `mcp__prowl_act_page` | `mcp__prowl_grant_site: prompt` | `mcp__prowl_exec_script: deny` |
-
-| Variable | Default | Purpose |
-|---|---|---|
-| `PROWL_ALLOW` | none | Sites always allowed besides local ones, comma separated, e.g. a staging server |
-| `PROWL_HEADED` | off | `1` starts with the browser window shown |
-| `PROWL_PROFILE_DIR` | `~/.prowl/profile` | Browser profile kept between sessions (logins, cookies) |
-| `PROWL_DOWNLOADS_DIR` | `~/.prowl/downloads` | Where downloads are saved; a name already there gets ` (1)` |
-
-The profile is prowl's own, never your personal browser. If another prowl
-session is already using it, the new one runs in a fresh in-memory profile and
-says so. Without a screen (for example over SSH), `show` says so and the
-browser keeps running hidden.
-
-## Limits
+## ⚠️ Limits
 
 - Content inside iframes isn't read or acted on; the frame is listed. Iframes
   from sites you haven't allowed aren't loaded at all.
@@ -86,7 +222,11 @@ browser keeps running hidden.
   assistant. prowl marks page content as data, and the consent rule keeps it
   from opening new sites, but it doesn't stop an assistant from acting on an
   allowed site. Keep approval prompts on for anything that matters.
+- Chrome runs without its sandbox (`--no-sandbox`), as Playwright starts it:
+  the sandbox fails on systems that restrict user namespaces, such as Ubuntu
+  24.04.
 
 ## License
 
-MIT
+MIT. `src/keys.rs` is ported from Playwright (Apache-2.0); its notice is in
+the file.

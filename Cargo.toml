@@ -1,0 +1,48 @@
+[package]
+# On crates.io as prowl-mcp (`prowl` is another crate there); the program is still `prowl`.
+name = "prowl-mcp"
+# The one place the version lives: `prowl --version` and `serverInfo.version` read it.
+version = "2.0.0"
+edition = "2024"
+rust-version = "1.89"
+description = "Token-lean browser MCP server: test local apps freely, browse other sites only after the user allows them"
+license = "MIT"
+repository = "https://github.com/RedFoxxo/prowl"
+readme = "README.md"
+# crates.io: at most 5 keywords, each under 20 characters.
+keywords = ["mcp", "mcp-server", "browser", "testing", "ai"]
+categories = ["command-line-utilities", "development-tools::testing"]
+include = ["/src/**", "/tests/golden/**", "/Cargo.toml", "/Cargo.lock", "/README.md", "/CHANGELOG.md", "/LICENSE"]
+
+[[bin]]
+name = "prowl"
+path = "src/main.rs"
+
+[dependencies]
+# ring instead of reqwest's default aws-lc-rs: it builds for every release target with
+# nothing but a C compiler (no cmake or NASM), including static musl Linux builds.
+reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "system-proxy"] }
+# SHA-256 of the downloaded browser; rustls already builds it.
+ring = "0.17"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+serde = { version = "1", features = ["derive"] }
+# preserve_order: exec_script answers keep the page's key order, as JSON.stringify does.
+serde_json = { version = "1", features = ["preserve_order"] }
+tokio = { version = "1", features = ["rt", "macros", "io-std", "io-util", "net", "process", "signal", "sync", "time"] }
+# WHATWG URL parsing, as the browser and the TypeScript build read URLs.
+url = "2.5"
+# Chrome for Testing comes as a zip file; deflate in Rust, nothing to link.
+zip = { version = "9", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+
+[target.'cfg(unix)'.dependencies]
+# The debugging pipe: Chrome reads file descriptor 3 and writes 4; kill(pid, 0) for the profile lock.
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+# The debugging pipe's inherited handles, and whether the process holding the profile lock runs.
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Threading"] }
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true
