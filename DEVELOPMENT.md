@@ -137,9 +137,7 @@ irm https://raw.githubusercontent.com/RedFoxxo/prowl/main/install.ps1 | iex
 Default folders: `~/.local/bin`, or `%LOCALAPPDATA%\Programs\prowl` on
 Windows. `PROWL_VERSION`, `PROWL_INSTALL_DIR` and `PROWL_NO_MODIFY_PATH` are a
 contract with installers built on the scripts. CI runs both against the latest
-release on Linux, macOS and Windows, twice each. The job skips itself while
-the latest release has no `prowl-linux-x64` (the npm-only 1.x releases):
-remove that step and its `if`s once 2.0.0 is out.
+release on Linux, macOS and Windows, twice each.
 
 ## Glama
 
