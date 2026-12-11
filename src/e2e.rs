@@ -324,7 +324,7 @@ scenario!(types_and_presses_keys_like_a_keyboard, |site| {
         &mut b,
         json!([
             { "do": "type", "ref": email, "value": "old" },
-            { "do": "press", "ref": email, "value": "Control+A" },
+            { "do": "press", "ref": email, "value": "ControlOrMeta+A" },
             { "do": "type", "value": "Zoë@x" },
             { "do": "press", "value": "Backspace" },
         ]),
