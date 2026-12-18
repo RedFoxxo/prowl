@@ -1,24 +1,19 @@
 //! Asking the user through the client before `grant_site` opens a site (MCP elicitation).
 //!
 //! A client of 2025-11-25 or earlier that declared `elicitation` in `initialize` is asked with a
-//! request prowl sends itself ([`Consent::Ask`]). A client of 2026-07-28 that lists `elicitation`
+//! request sent through den's `Peer` ([`Consent::Ask`]). A client of 2026-07-28 that lists `elicitation`
 //! among its capabilities is asked with the multi round-trip pattern: the call answers
 //! `input_required` and the client retries it with its `inputResponses` ([`Consent::Retry`]).
 //! Any other client keeps the old behaviour: the client's approval rules on the tool name.
 
-use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
-
 use serde_json::{Value, json};
-use tokio::sync::{mpsc, oneshot};
 
 /// How the user is asked about one `grant_site` call.
 pub enum Consent {
     /// The client cannot be asked: its approval rules on the tool name are the consent.
     Unasked,
     /// Send `elicitation/create` and wait for the client's answer.
-    Ask(Elicitor),
+    Ask(den::Peer),
     /// Stateless: the client's `inputResponses` of this retry, none on the first round.
     Retry(Option<Value>),
 }
@@ -31,12 +26,23 @@ pub enum Verdict {
     Dismissed,
 }
 
-/// Does a client's `elicitation` capability include forms? (An empty object means forms only.)
-pub fn supports_forms(capabilities: &Value) -> bool {
-    match capabilities.get("elicitation") {
-        Some(Value::Object(modes)) => modes.is_empty() || modes.contains_key("form"),
-        _ => false,
+impl Consent {
+    /// How this call may ask: by den's request (handshake era), by `input_required` (stateless),
+    /// or not at all when the client cannot show a form.
+    pub fn of(call: &den::Call) -> Consent {
+        if !call.can_elicit_forms() {
+            Consent::Unasked
+        } else if call.stateless {
+            Consent::Retry(call.input_responses.clone())
+        } else {
+            Consent::Ask(call.peer.clone())
+        }
     }
+}
+
+/// Asks the client; its `result`, or None when it answered with an error or is gone.
+pub async fn ask(peer: &den::Peer, params: Value) -> Option<Value> {
+    peer.request("elicitation/create", params).await.ok()
 }
 
 /// The `elicitation/create` parameters asking whether to open `host`.
@@ -85,88 +91,6 @@ pub fn verdict(result: &Value) -> Verdict {
     }
 }
 
-#[derive(Default)]
-struct PendingState {
-    waiting: HashMap<String, oneshot::Sender<Option<Value>>>,
-    closed: bool,
-}
-
-#[derive(Default)]
-struct Shared {
-    state: Mutex<PendingState>,
-    next: AtomicU64,
-}
-
-/// Sends requests to the client and routes its answers back by id.
-#[derive(Clone)]
-pub struct Elicitor {
-    out: mpsc::UnboundedSender<String>,
-    shared: Arc<Shared>,
-}
-
-/// Forgets a request nobody waits for any more (its call was cancelled).
-struct Forget<'a>(&'a Shared, String);
-
-impl Drop for Forget<'_> {
-    fn drop(&mut self) {
-        if let Ok(mut state) = self.0.state.lock() {
-            state.waiting.remove(&self.1);
-        }
-    }
-}
-
-impl Elicitor {
-    pub fn new(out: mpsc::UnboundedSender<String>) -> Self {
-        Elicitor {
-            out,
-            shared: Arc::default(),
-        }
-    }
-
-    /// Asks the client; its `result`, or None when it answered with an error or is gone.
-    pub async fn ask(&self, params: Value) -> Option<Value> {
-        let id = format!(
-            "prowl-{}",
-            self.shared.next.fetch_add(1, Ordering::Relaxed) + 1
-        );
-        let (sender, receiver) = oneshot::channel();
-        {
-            let mut state = self.shared.state.lock().ok()?;
-            if state.closed {
-                return None;
-            }
-            state.waiting.insert(id.clone(), sender);
-        }
-        let _forget = Forget(&self.shared, id.clone());
-        let line =
-            json!({ "jsonrpc": "2.0", "id": id, "method": "elicitation/create", "params": params });
-        self.out.send(line.to_string()).ok()?;
-        receiver.await.ok().flatten()
-    }
-
-    /// Hands the client's answer to the call waiting for it. False when it was not ours.
-    pub fn answer(&self, id: &Value, message: &Value) -> bool {
-        let Some(id) = id.as_str() else { return false };
-        let sender = self
-            .shared
-            .state
-            .lock()
-            .ok()
-            .and_then(|mut state| state.waiting.remove(id));
-        let Some(sender) = sender else { return false };
-        let _ = sender.send(message.get("result").cloned());
-        true
-    }
-
-    /// The client is gone: every waiting call stops waiting, and no new one starts.
-    pub fn close(&self) {
-        if let Ok(mut state) = self.shared.state.lock() {
-            state.closed = true;
-            state.waiting.clear();
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -186,14 +110,6 @@ mod tests {
         assert_eq!(said("decline", None), Verdict::Deny);
         assert_eq!(said("cancel", None), Verdict::Dismissed);
         assert_eq!(verdict(&json!({})), Verdict::Dismissed);
-    }
-
-    #[test]
-    fn forms_are_what_the_client_must_support() {
-        assert!(supports_forms(&json!({ "elicitation": {} })));
-        assert!(supports_forms(&json!({ "elicitation": { "form": {} } })));
-        assert!(!supports_forms(&json!({ "elicitation": { "url": {} } })));
-        assert!(!supports_forms(&json!({})));
     }
 
     #[test]

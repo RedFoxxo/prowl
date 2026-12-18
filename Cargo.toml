@@ -19,6 +19,7 @@ name = "prowl"
 path = "src/main.rs"
 
 [dependencies]
+mcp-den = "0.1"
 # ring instead of reqwest's default aws-lc-rs: it builds for every release target with
 # nothing but a C compiler (no cmake or NASM), including static musl Linux builds.
 reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "system-proxy"] }

@@ -83,8 +83,8 @@ Rust (edition 2024, stable, 1.89 or newer): `tokio` (current-thread runtime),
 `serde`/`serde_json` (`preserve_order`), `reqwest` with rustls and ring (the
 browser download), `ring` (SHA-256), `zip`, `url`, `libc` (Unix) and
 `windows-sys` (Windows) for the pipe and the lock. No MCP SDK and no CDP
-crate: `src/mcp.rs` serves the protocol by hand and `src/cdp.rs` is a thin CDP
-client. Add a crate only for a concrete need these cannot meet.
+crate: `src/mcp.rs` wires the tools into the shared `mcp-den` crate (the MCP
+protocol layer) and `src/cdp.rs` is a thin CDP client. Add a crate only for a concrete need these cannot meet.
 
 The version lives only in `Cargo.toml`. Commands, moving to a new Chrome for
 Testing and releasing: `DEVELOPMENT.md`.
@@ -94,9 +94,9 @@ Testing and releasing: `DEVELOPMENT.md`.
 ```
 src/
   main.rs       `prowl` (stdio server; closes the browser on exit or SIGTERM), `prowl install`, --version, --help
-  mcp.rs        MCP over stdio by hand (also sends elicitation/create and routes the client's answers by id; notifications/cancelled aborts the call, unanswered): initialize (2025-11-25 and earlier) or per-request _meta (2026-07-28), server/discover, ping, tools/list, tools/call; one call at a time
+  mcp.rs        the den wiring: `den::Handler` for the tools (one call at a time, they share one browser), `Server::new("prowl", ..)` with the tool list, `OnClose::Finish`; protocol, eras, cancellation and panic safety are den's
   config.rs     PROWL_ALLOW, PROWL_HEADED, PROWL_PROFILE_DIR, PROWL_DOWNLOADS_DIR, PROWL_UPLOAD_DIR (defaults under PROWL_HOME)
-  consent.rs    asking the user through the client before grant_site (MCP elicitation, both eras)
+  consent.rs    asking the user through the client before grant_site (MCP elicitation, both eras: den's `Peer::request`, or `Reply::InputRequired` and `Call::input_responses`)
   network.rs    act_page's mock, block, offline and throttle rules: URL matching, Fetch answers
   sites.rs      which sites may open: local, always allowed, granted
   fetch.rs      the pinned Chrome for Testing: version, SHA-256 per system, download and unpack into PROWL_HOME

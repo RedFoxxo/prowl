@@ -6,6 +6,7 @@ server handshake.
 
 ## Unreleased
 
+- MCP layer moved to the shared `mcp-den` crate; no change for clients.
 - **`grant_site` asks you through the client.** A client that declared
   elicitation (2025-11-25 and earlier) gets an `elicitation/create` form from
   prowl; a 2026-07-28 client gets an `input_required` answer and retries with

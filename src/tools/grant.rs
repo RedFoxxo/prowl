@@ -27,7 +27,7 @@ pub async fn grant_site(
     if let Some(host) = host {
         let verdict = match consent {
             Consent::Unasked => Verdict::Allow,
-            Consent::Ask(client) => match client.ask(consent::request(&host, reason)).await {
+            Consent::Ask(peer) => match consent::ask(peer, consent::request(&host, reason)).await {
                 Some(result) => consent::verdict(&result),
                 None => {
                     return Answer::Done(failure(format!(
