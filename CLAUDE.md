@@ -82,7 +82,7 @@ Testing and releasing: `DEVELOPMENT.md`.
 ```
 src/
   main.rs       `prowl` (stdio server; closes the browser on exit or SIGTERM), `prowl install`, --version, --help
-  mcp.rs        MCP over stdio by hand: initialize, ping, tools/list, tools/call; one call at a time
+  mcp.rs        MCP over stdio by hand: initialize (2025-11-25 and earlier) or per-request _meta (2026-07-28), server/discover, ping, tools/list, tools/call; one call at a time
   config.rs     PROWL_ALLOW, PROWL_HEADED, PROWL_PROFILE_DIR, PROWL_DOWNLOADS_DIR (defaults under PROWL_HOME)
   sites.rs      which sites may open: local, always allowed, granted
   fetch.rs      the pinned Chrome for Testing: version, SHA-256 per system, download and unpack into PROWL_HOME
