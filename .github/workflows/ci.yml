@@ -47,7 +47,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - if: runner.os == 'Linux'
-        run: shellcheck install.sh mcpb/*.sh
+        run: shellcheck install.sh mcpb/*.sh scripts/*.sh
       - if: runner.os != 'Windows'
         run: |
           sh install.sh

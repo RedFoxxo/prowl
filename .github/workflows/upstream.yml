@@ -1,0 +1,52 @@
+name: upstream
+
+# Chrome for Testing is pinned in src/fetch.rs. Once a week this compares the pin with the
+# Stable channel and keeps one open issue when they differ; scripts/pin-chrome.sh moves the
+# pin. It also downloads the five zips of the pinned version and checks their SHA-256, which
+# CI cannot do for the two systems it has no runner for (Linux arm64, macOS Intel).
+on:
+  schedule:
+    - cron: '17 6 * * 1'
+  workflow_dispatch:
+  push:
+    paths: [src/fetch.rs, scripts/pin-chrome.sh]
+
+permissions:
+  contents: read
+
+jobs:
+  stable:
+    if: github.event_name != 'push'
+    runs-on: ubuntu-latest
+    permissions:
+      issues: write
+      contents: read
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v7
+      - name: Compare the pin with Stable
+        run: |
+          set -euo pipefail
+          pinned=$(sed -n 's/^pub const CHROME: &str = "\(.*\)";/\1/p' src/fetch.rs)
+          stable=$(curl -fsSL https://googlechromelabs.github.io/chrome-for-testing/last-known-good-versions.json | jq -r '.channels.Stable.version')
+          echo "pinned $pinned, stable $stable"
+          [ -n "$stable" ] && [ "$stable" != null ] || { echo "::error::no Stable version found"; exit 1; }
+          if [ "$pinned" = "$stable" ]; then exit 0; fi
+          title="Upstream: Chrome for Testing $stable is out"
+          body="prowl pins Chrome for Testing $pinned (src/fetch.rs); Stable is now $stable. Run \`scripts/pin-chrome.sh\`, update README.md and CHANGELOG.md, and run \`cargo test\`. See DEVELOPMENT.md, \"Moving to a new Chrome for Testing\"."
+          existing=$(gh issue list --repo "$GITHUB_REPOSITORY" --state open --search "Upstream: Chrome for Testing in:title" --json number,title | jq -r --arg t "$title" '.[] | select(.title == $t) | .number' | head -1)
+          if [ -n "$existing" ]; then
+            gh issue edit "$existing" --repo "$GITHUB_REPOSITORY" --body "$body"
+          else
+            # An older issue for an earlier version is out of date: close it.
+            gh issue list --repo "$GITHUB_REPOSITORY" --state open --search "Upstream: Chrome for Testing in:title" --json number | jq -r '.[].number' |
+              while read -r n; do gh issue close "$n" --repo "$GITHUB_REPOSITORY" --comment "Superseded by a newer version."; done
+            gh issue create --repo "$GITHUB_REPOSITORY" --title "$title" --body "$body"
+          fi
+
+  pins:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - run: sh scripts/pin-chrome.sh --check
