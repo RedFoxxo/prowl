@@ -4,7 +4,8 @@
 # is built against glibc, so it does not run on Alpine: to use prowl, install it
 # on your machine (README, Install).
 FROM rust:1-alpine AS build
-RUN apk add --no-cache musl-dev build-base cmake perl
+# aws-lc builds C and assembly: a C compiler (build-base) and musl-dev.
+RUN apk add --no-cache musl-dev build-base
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
 COPY src ./src
