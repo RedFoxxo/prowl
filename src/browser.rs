@@ -103,9 +103,15 @@ pub fn error_text(error: &str) -> String {
     error.lines().next().unwrap_or("").to_string()
 }
 
+#[cfg(unix)]
 fn running_as_root() -> bool {
     // SAFETY: geteuid has no arguments and cannot fail.
-    cfg!(unix) && unsafe { libc::geteuid() } == 0
+    unsafe { libc::geteuid() == 0 }
+}
+
+#[cfg(not(unix))]
+fn running_as_root() -> bool {
+    false
 }
 
 /// Whether Chrome's start failed because its sandbox could not be set up.
@@ -148,19 +154,22 @@ pub struct NetEntry {
 
 impl NetEntry {
     /// Document, fetch and XHR requests count for settling, until they answer or have been
-    /// open so long that they are a stream or a long poll, not a page still loading.
-    fn pending(&self) -> bool {
+    /// open so long that they are a stream or a long poll, not a page still loading. `slowed`
+    /// is the latency `throttle` adds on purpose: such a request is not a stream.
+    fn pending(&self, slowed: Duration) -> bool {
         matches!(self.kind.as_str(), "document" | "fetch" | "xhr")
             && self.ms.is_none()
             && !self.responded
-            && self.started.elapsed() < LONG_REQUEST
+            && self.started.elapsed() < LONG_REQUEST + slowed
     }
 }
 
 impl Tab {
     /// Requests that settling waits for.
     fn pending(&self) -> usize {
-        self.net.iter().filter(|e| e.pending()).count()
+        // The emulated latency applies on the way out and on the way back.
+        let slowed = Duration::from_millis(self.conditions.latency_ms.saturating_mul(2));
+        self.net.iter().filter(|e| e.pending(slowed)).count()
     }
 }
 
@@ -2014,6 +2023,37 @@ fn save(received: &Path, dir: &Path, name: &str) -> Result<(PathBuf, u64), Strin
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn fetch_started(ago: Duration) -> NetEntry {
+        NetEntry {
+            id: 1,
+            seq: 1,
+            method: "POST".into(),
+            url: "http://127.0.0.1/api".into(),
+            kind: "fetch".into(),
+            started: Instant::now() - ago,
+            status: None,
+            failure: None,
+            ms: None,
+            content_type: None,
+            post_data: None,
+            has_post_data: false,
+            responded: false,
+            session: String::new(),
+            request_id: String::new(),
+        }
+    }
+
+    /// A request slowed down on purpose by `throttle` is still a page loading, not a stream.
+    #[test]
+    fn throttled_latency_extends_the_wait_for_a_slow_request() {
+        let entry = fetch_started(Duration::from_millis(2000));
+        assert!(
+            !entry.pending(Duration::ZERO),
+            "a plain 2 s request is a stream"
+        );
+        assert!(entry.pending(Duration::from_millis(1500) * 2));
+    }
 
     #[test]
     fn shortens_urls_on_the_page_origin_only() {
