@@ -7,7 +7,7 @@ use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
 /// The version prowl is measured against; `DEVELOPMENT.md` says how to move to a new one.
-pub const CHROME: &str = "159.0.8154.59";
+pub const CHROME: &str = "159.0.8154.112";
 
 /// A Chrome for Testing download: its platform name, the SHA-256 of its zip, and the
 /// executable's path inside the zip.
@@ -16,31 +16,31 @@ type Build = (&'static str, &'static str, &'static str);
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 const BUILD: Option<Build> = Some((
     "linux64",
-    "90a50ae501264dcba9ebacf3986475a8ca4fc42c455d06e431da85bea4cca423",
+    "6b10f4a9d82f26bff4c2ad4884f3ff955245de7cd8c9ec0745eee485fdd2f4eb",
     "chrome-linux64/chrome",
 ));
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 const BUILD: Option<Build> = Some((
     "linux-arm64",
-    "fe56e982b4c76a71884a0ebc624ad8c0e47a8b64675bca90e588036adfac3fe9",
+    "e843c235a8544e90d5db31d8113d49b3cffc40e57e3701280791a455c2994b5d",
     "chrome-linux-arm64/chrome",
 ));
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 const BUILD: Option<Build> = Some((
     "mac-arm64",
-    "f5ee4cd641f1c3b0b15ec3f5126881fc08a9bf61a35c84b869379c842b6da0b4",
+    "5e17989f49537c43cc79c976d395f59fdae24d3e5c819922fd7ead662d9ad743",
     "chrome-mac-arm64/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing",
 ));
 #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
 const BUILD: Option<Build> = Some((
     "mac-x64",
-    "e1d5e822c1d4041ca189a316996476d88f1925169d6f8398e1d2234f55eece05",
+    "01d22a50096e9d46979845ec0b71ae54c2bc13334a474575ef7c7bd3f6c3a2dd",
     "chrome-mac-x64/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing",
 ));
 #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
 const BUILD: Option<Build> = Some((
     "win64",
-    "111c3b64dde36b711af2b676d7a36ed224f7de9cce7f59690b272e5809b7716d",
+    "15213afbf51b58d415731ad42d53fac7e2151b534c4325c2b14c5899e9ca9f31",
     "chrome-win64/chrome.exe",
 ));
 #[cfg(not(any(

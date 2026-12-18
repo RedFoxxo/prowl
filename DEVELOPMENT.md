@@ -47,7 +47,7 @@ it are in `src/fetch.rs`.
 2. Compute the five checksums:
 
    ```sh
-   v=159.0.8154.59
+   v=159.0.8154.112
    for p in linux64 linux-arm64 mac-arm64 mac-x64 win64; do
      echo "$p $(curl -fsSL "https://storage.googleapis.com/chrome-for-testing-public/$v/$p/chrome-$p.zip" | sha256sum | cut -d' ' -f1)"
    done

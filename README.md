@@ -129,7 +129,7 @@ before it is unpacked.
 
 | Browser | Download | Kept in |
 |---|---|---|
-| Chrome for Testing 159.0.8154.59 | about 210 MB | `~/.prowl/chrome-159.0.8154.59` (or `PROWL_HOME`) |
+| Chrome for Testing 159.0.8154.112 | about 210 MB | `~/.prowl/chrome-159.0.8154.112` (or `PROWL_HOME`) |
 
 A new prowl release may name a newer version; the old folder can then be
 deleted. On Linux, Chrome needs the usual desktop libraries (NSS, GTK and the

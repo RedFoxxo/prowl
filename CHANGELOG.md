@@ -4,6 +4,17 @@ Versions follow [Semantic Versioning](https://semver.org/). The version lives in
 `Cargo.toml` and is reported by `prowl --version` and to MCP clients in the
 server handshake.
 
+## Unreleased
+
+- **MCP 2026-07-28.** Clients of the new stateless revision work: they skip
+  the handshake, name their version in each request's `_meta`, and can ask
+  `server/discover` what the server supports. Clients of 2025-11-25 and
+  earlier keep the `initialize` handshake as before. The server no longer
+  claims `tools.listChanged`, which it never sent.
+- **Chrome for Testing 159.0.8154.112** (was 159.0.8154.59), the current
+  stable patch. It downloads once on first use; the old
+  `~/.prowl/chrome-159.0.8154.59` folder can be deleted.
+
 ## 2.0.0 — 2026-12-11
 
 prowl 2.0.0 is a Rust rewrite with the same six tools, parameters, settings
