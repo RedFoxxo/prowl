@@ -28,7 +28,9 @@ Releases are listed in [CHANGELOG.md](CHANGELOG.md).
   `grant_site`, which your client asks you to approve. The site and its
   subdomains then stay allowed until the session ends. The check runs inside
   the browser before any request is sent, for pages, iframes, links,
-  redirects, popups and new tabs alike.
+  redirects, popups and new tabs alike. A client that supports MCP
+  elicitation is also asked by prowl itself (see
+  [Asking you](#asking-you-through-the-client)), whatever its approval rules say.
 - 🤏 **Small answers.** After an action you get what changed on the page (or
   the new page after a navigation), plus new console errors, failed requests
   and downloads, instead of the whole page again. A GitHub repository page is
@@ -211,14 +213,45 @@ Allow the `read_` and `act_` tools, ask before `grant_site`, deny
 | `read_page` | The page as text: headings, lists, table rows, controls as `[e12 button "Save" disabled]` with state and value. Hidden elements left out |
 | `read_logs` | Console errors, page errors and failed requests since the page loaded; every request; one request with payload and response body |
 | `read_screenshot` | A picture of the viewport or one element, longest side 1024px by default, with its token cost |
-| `act_page` | Steps in order: goto, click, fill, type, press, select, check, hover, upload, scroll, wait, back, reload, tabs, dialogs, show/hide the window |
+| `act_page` | Steps in order: goto, click, fill, type, press, select, check, hover, upload, scroll, wait, back, reload, tabs, dialogs, show/hide the window, network mocks, blocks, offline and throttling |
 | `grant_site` | Allow a site that is not local, for this session |
 | `exec_script` | Run JavaScript in the page |
 
 Tool names start with their tier (`read_`, `act_`, `grant_`, `exec_`), so
 client approval rules can allow reading and acting, ask before `grant_site`
-and block `exec_script`. The six tools cost about 5,300 characters of tool
+and block `exec_script`. The six tools cost about 6,000 characters of tool
 list on every request.
+
+### Asking you through the client
+
+When your client declares the MCP `elicitation` capability (in `initialize`
+for 2025-11-25 and earlier; in each request's `_meta` client capabilities for
+2026-07-28), `grant_site` shows you a form before anything is allowed: the
+host, the reason the assistant gave (`reason`, optional) and the choice
+*Allow for this session* or *Deny*. Only an accepted "allow" opens the site;
+decline, cancel, an error or a closed client allow nothing, and the assistant
+is told so. Older clients keep the behaviour above: your approval rules on
+`grant_site` are the only consent. Keep them on anyway.
+
+### Testing a page's network
+
+`act_page` steps change the network of the current tab only, until
+`reset_network` or until the tab closes:
+
+```json
+{"do":"mock","url":"/api/orders","status":500,"body":"{\"error\":\"down\"}"}
+{"do":"block","url":"analytics*.js"}
+{"do":"offline"}
+{"do":"throttle","ms":800,"kbps":200}
+{"do":"reset_network"}
+```
+
+`url` is text the request URL contains; `*` stands for any characters. The
+newest matching rule wins. A mocked request is answered inside the browser and
+never reaches the server; mocks add permissive CORS headers unless you set
+`access-control-allow-origin`. A mock never opens a site that is not allowed:
+the page check runs first, for mocked pages too. Rules are lost when prowl
+restarts the browser to show or hide the window.
 
 ## ⚠️ Limits
 

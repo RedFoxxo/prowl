@@ -6,6 +6,19 @@ server handshake.
 
 ## Unreleased
 
+- **`grant_site` asks you through the client.** A client that declared
+  elicitation (2025-11-25 and earlier) gets an `elicitation/create` form from
+  prowl; a 2026-07-28 client gets an `input_required` answer and retries with
+  its `inputResponses`. Only an accepted "allow" grants; decline, cancel and
+  errors do not. `grant_site` takes an optional `reason` to show. Clients
+  without elicitation behave as before.
+- **Network steps in `act_page`:** `mock`, `block`, `offline`, `throttle` and
+  `reset_network`, for the current tab. Mocked requests never reach the
+  server; the page consent check still runs first.
+- **Settling no longer waits for requests that stay open** (streams, long
+  polls: those that answered or have run over 1.5 s) or for attribute-only DOM
+  changes. Request payloads are kept to 2,000 characters. An `act_page` call
+  that starts with `goto` skips reading the page it is leaving.
 - **The consent guard fails closed.** If the browser cannot turn on the check
   for a new tab or frame, that tab is closed instead of loading unchecked.
   Targets other than workers are guarded like frames.

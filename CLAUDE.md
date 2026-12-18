@@ -43,6 +43,10 @@ This is the reason prowl exists. Every change must keep it:
 - One process per profile: an OS lock (`File::try_lock`) on `prowl.lock` in the
   profile folder; the pid in it is only for people. A second session runs in
   memory and says so; a crash frees the lock.
+- When the client declared elicitation, `grant_site` also asks the user through
+  it (`src/consent.rs`) and grants only on an explicit accept of "allow"; mocks
+  and blocks (`src/network.rs`) run after the Document consent check, never
+  instead of it.
 - `grant_site` is the only `grant_` tool. Clients ask the user before it runs;
   its description tells the assistant to call it only after the user agreed.
 - Non-web schemes (`file:`, `data:`, `chrome:` …) are never opened.
@@ -90,8 +94,10 @@ Testing and releasing: `DEVELOPMENT.md`.
 ```
 src/
   main.rs       `prowl` (stdio server; closes the browser on exit or SIGTERM), `prowl install`, --version, --help
-  mcp.rs        MCP over stdio by hand (notifications/cancelled aborts the call, unanswered): initialize (2025-11-25 and earlier) or per-request _meta (2026-07-28), server/discover, ping, tools/list, tools/call; one call at a time
+  mcp.rs        MCP over stdio by hand (also sends elicitation/create and routes the client's answers by id; notifications/cancelled aborts the call, unanswered): initialize (2025-11-25 and earlier) or per-request _meta (2026-07-28), server/discover, ping, tools/list, tools/call; one call at a time
   config.rs     PROWL_ALLOW, PROWL_HEADED, PROWL_PROFILE_DIR, PROWL_DOWNLOADS_DIR, PROWL_UPLOAD_DIR (defaults under PROWL_HOME)
+  consent.rs    asking the user through the client before grant_site (MCP elicitation, both eras)
+  network.rs    act_page's mock, block, offline and throttle rules: URL matching, Fetch answers
   sites.rs      which sites may open: local, always allowed, granted
   fetch.rs      the pinned Chrome for Testing: version, SHA-256 per system, download and unpack into PROWL_HOME
   process.rs    starting Chrome with the debugging pipe; the profile lock
