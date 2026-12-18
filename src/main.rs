@@ -39,6 +39,7 @@ Settings (environment):
   PROWL_HEADED          1 starts with the browser window shown
   PROWL_PROFILE_DIR     browser profile kept between sessions (default: PROWL_HOME/profile)
   PROWL_DOWNLOADS_DIR   where downloads are saved (default: PROWL_HOME/downloads)
+  PROWL_UPLOAD_DIR      the only folder act_page upload may read files from (default: the working directory)
   PROWL_HOME            prowl's folder (default: ~/.prowl)
 
 Options:
@@ -94,21 +95,27 @@ async fn serve() -> ExitCode {
         }
     };
     let config = Config::load(|name| std::env::var(name).ok(), home);
+    let sites = Sites::new(&config.allow);
+    for why in sites.dropped() {
+        eprintln!("prowl: PROWL_ALLOW entry ignored: {why}");
+    }
+    let allowed = sites.always().to_vec();
     let browser = Browser::new(
-        Sites::new(&config.allow),
+        sites,
         Options {
             profile_dir: Some(config.profile_dir),
             downloads_dir: Some(config.downloads_dir),
+            upload_dir: config.upload_dir,
             headed: config.headed,
             args: Vec::new(),
             screen: None,
         },
     );
     let browser = Arc::new(Mutex::new(browser));
-    let always = if config.allow.is_empty() {
+    let always = if allowed.is_empty() {
         String::new()
     } else {
-        format!("; always allowed: {}", config.allow.join(", "))
+        format!("; always allowed: {}", allowed.join(", "))
     };
     eprintln!("prowl: ready on stdio{always}");
     tokio::select! {

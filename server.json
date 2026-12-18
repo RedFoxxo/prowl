@@ -34,6 +34,10 @@
           "description": "Where downloads are saved (default <PROWL_HOME>/downloads)"
         },
         {
+          "name": "PROWL_UPLOAD_DIR",
+          "description": "The only folder act_page upload may read files from (default: the working directory)"
+        },
+        {
           "name": "PROWL_HOME",
           "description": "Folder for the browser prowl downloads and its default profile and downloads folders (default ~/.prowl, on Windows %USERPROFILE%\\.prowl)"
         }

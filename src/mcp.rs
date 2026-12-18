@@ -1,15 +1,18 @@
 //! MCP over stdio: one JSON-RPC message per line. prowl only serves tools, so it answers
-//! `initialize`, `server/discover`, `ping`, `tools/list` and `tools/call`.
+//! `initialize`, `server/discover`, `ping`, `tools/list` and `tools/call`, and stops a call the
+//! client cancels (`notifications/cancelled`) without answering it.
 //!
 //! Both eras of the protocol are served. A client of 2025-11-25 or earlier opens with
 //! `initialize`; a client of 2026-07-28 or later sends no handshake and names its version in
 //! each request's `_meta`, and gets `resultType`, the server's identity and cache hints back.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::sync::{Mutex, mpsc, oneshot};
+use tokio::task::AbortHandle;
 
 use crate::browser::Browser;
 use crate::tools;
@@ -113,6 +116,8 @@ async fn serve_on(
     });
 
     let mut calls = Vec::new();
+    // Calls still running, by request id, so a cancellation can stop one.
+    let running: Arc<std::sync::Mutex<HashMap<String, AbortHandle>>> = Arc::default();
     let mut lines = BufReader::new(input).lines();
     while let Ok(Some(line)) = lines.next_line().await {
         if line.trim().is_empty() {
@@ -122,6 +127,14 @@ async fn serve_on(
             let _ = out.send(error(Value::Null, -32700, "Parse error"));
             continue;
         };
+        if message.get("method").and_then(Value::as_str) == Some("notifications/cancelled") {
+            let asked = message.pointer("/params/requestId");
+            let handle = asked.and_then(|id| running.lock().ok()?.remove(&id.to_string()));
+            if let Some(handle) = handle {
+                handle.abort();
+            }
+            continue;
+        }
         // Notifications (no id) and the client's answers (no method) need nothing back.
         let (Some(method), Some(id)) = (
             message.get("method").and_then(Value::as_str),
@@ -198,16 +211,29 @@ async fn serve_on(
                 };
                 let args = params.get("arguments").cloned().unwrap_or(Value::Null);
                 let (browser, out) = (browser.clone(), out.clone());
+                let run = tokio::spawn(async move {
+                    // One call at a time: they share one browser and its current tab.
+                    let mut browser = browser.lock().await;
+                    tools::call(&mut browser, &name, &args).await
+                });
+                let key = id.to_string();
+                if let Ok(mut running) = running.lock() {
+                    running.insert(key.clone(), run.abort_handle());
+                }
+                calls.retain(|call: &tokio::task::JoinHandle<()>| !call.is_finished());
+                let running = running.clone();
                 calls.push(tokio::spawn(async move {
-                    // A panic in one tool answers that call with an error instead of leaving it unanswered.
-                    let run = tokio::spawn(async move {
-                        // One call at a time: they share one browser and its current tab.
-                        let mut browser = browser.lock().await;
-                        tools::call(&mut browser, &name, &args).await
-                    });
-                    let result = run
-                        .await
-                        .unwrap_or_else(|_| tools::failure("prowl: internal error"));
+                    let finished = run.await;
+                    if let Ok(mut running) = running.lock() {
+                        running.remove(&key);
+                    }
+                    // A cancelled call gets no answer. A panic in one tool answers that call
+                    // with an error instead of leaving it unanswered.
+                    let result = match finished {
+                        Ok(result) => result,
+                        Err(e) if e.is_cancelled() => return,
+                        Err(_) => tools::failure("prowl: internal error"),
+                    };
                     let result = if modern {
                         stateless(result.to_json())
                     } else {
@@ -254,6 +280,7 @@ mod tests {
         let options = Options {
             profile_dir: None,
             downloads_dir: None,
+            upload_dir: None,
             headed: false,
             args: Vec::new(),
             screen: None,
@@ -274,12 +301,53 @@ mod tests {
         assert_eq!(answers[2]["result"]["isError"], true);
     }
 
+    /// A call the client cancels stops and gets no answer; the others are answered.
+    #[tokio::test]
+    async fn a_cancelled_call_is_stopped_and_not_answered() {
+        let requests = concat!(
+            r#"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"read_page","arguments":{}}}"#,
+            "\n",
+            r#"{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":7}}"#,
+            "\n",
+            r#"{"jsonrpc":"2.0","id":8,"method":"ping"}"#,
+            "\n",
+        );
+        let (output, mut written) = tokio::io::duplex(64 * 1024);
+        let options = Options {
+            profile_dir: None,
+            downloads_dir: None,
+            upload_dir: None,
+            headed: false,
+            args: Vec::new(),
+            screen: None,
+        };
+        let browser = Arc::new(Mutex::new(Browser::new(Sites::new(&[]), options)));
+        // The call waits for the browser, which this test holds: only a cancellation ends it.
+        let held = browser.lock().await;
+        let served = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            serve_on(requests.as_bytes(), output, browser.clone()),
+        )
+        .await;
+        assert!(served.is_ok(), "the cancelled call kept the server waiting");
+        drop(held);
+        let mut text = String::new();
+        written.read_to_string(&mut text).await.unwrap();
+        let answers: Vec<Value> = text
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(answers.len(), 1, "{text}");
+        assert_eq!(answers[0]["id"], 8);
+    }
+
     async fn exchange(requests: &[Value]) -> (Vec<Value>, Option<String>) {
         let input: String = requests.iter().map(|r| format!("{r}\n")).collect();
         let (output, mut written) = tokio::io::duplex(1 << 20);
         let options = Options {
             profile_dir: None,
             downloads_dir: None,
+            upload_dir: None,
             headed: false,
             args: Vec::new(),
             screen: None,

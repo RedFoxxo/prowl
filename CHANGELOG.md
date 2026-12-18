@@ -6,6 +6,30 @@ server handshake.
 
 ## Unreleased
 
+- **The consent guard fails closed.** If the browser cannot turn on the check
+  for a new tab or frame, that tab is closed instead of loading unchecked.
+  Targets other than workers are guarded like frames.
+- **`upload` reads only from one folder:** `PROWL_UPLOAD_DIR` (new, default the
+  working directory), links resolved. Absolute paths and `../` outside it are
+  refused, and so is a drive root or the home folder as that folder.
+- **Typed addresses:** `[::1]:3000` and `127.1:3000` open over http.
+- **`PROWL_ALLOW`** applies the rule `grant_site` has: an entry such as `com`
+  is ignored, and prowl says so on start.
+- **Cancelling a call** (`notifications/cancelled`) stops it and sends no
+  answer, as the protocol asks.
+- **Profile lock** is an operating-system lock now: a reused pid or a
+  container where every process is pid 1 no longer confuses it.
+- **Chrome's sandbox stays on** unless it cannot start (then prowl says so in
+  each answer) or prowl runs as root.
+- A crashed page's tab is closed and the next step opens a new one; one odd
+  browser event no longer stops prowl from tracking tabs.
+- **Page text is marked as data** before console, dialog and blocked-URL lines,
+  and in `read_logs` lists.
+- Releases carry GitHub build attestations (`gh attestation verify`). A weekly
+  workflow opens an issue when Chrome for Testing Stable moves;
+  `scripts/pin-chrome.sh` computes the new checksums.
+- The README lists the local forms prowl accepts and the traffic it does not
+  check (prefetch, WebSockets, beacons, preconnect).
 - **MCP 2026-07-28.** Clients of the new stateless revision work: they skip
   the handshake, name their version in each request's `_meta`, and can ask
   `server/discover` what the server supports. Clients of 2025-11-25 and

@@ -87,8 +87,8 @@ reached a "blocked" host:
 | Popup to a blocked host | 0 | yes |
 | Popup that redirects to a blocked host | 0 | yes |
 
-Not tried: an allowed iframe on another site (which Chrome runs in its own
-process) that then navigates to a blocked host. Add it to the recordings.
+An allowed iframe on another site (which Chrome runs in its own process) that
+then navigates to a blocked host is covered by an e2e test (0 requests).
 
 ## Order of work
 

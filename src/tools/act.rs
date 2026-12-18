@@ -1,5 +1,6 @@
 //! act_page: steps in order, stopping at the first that fails, answered with what changed.
 
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use serde_json::{Value, json};
@@ -9,7 +10,7 @@ use super::args::Args;
 use super::{ToolResult, UNTRUSTED, element_ref, failure, header, snapshot, text};
 use crate::browser::{Browser, INPAGE, REF_ATTR, error_text};
 use crate::format::{diff_lines, paginate};
-use crate::sites::{has_scheme, is_local_host};
+use crate::sites::{has_scheme, host_of, is_local_host};
 use crate::{js, keys};
 
 pub const DESCRIPTION: &str = "Run steps in the browser, in order, stopping at the first that fails: goto url, click/fill/type/press/select/check/uncheck/hover/upload/scroll ref, wait for text or ms, back, forward, reload, tab index, close_tab, dialog (how to answer the next confirm or prompt; they are dismissed otherwise), show/hide the browser window (show it so the user signs in to a service themselves instead of giving you their password). Local sites (localhost, 127.0.0.1) open freely; any other site only after grant_site. Answers with what changed on the page (or the new page after a navigation), new console errors, failed requests and downloads.";
@@ -134,16 +135,12 @@ fn target(url: &str) -> String {
     if has_scheme(url) || schemes.iter().any(|s| lower.starts_with(s)) {
         return url.to_string();
     }
-    let host = lower.split(['/', ':', '?', '#']).next().unwrap_or("");
-    let ip = host.split('.').count() == 4
-        && host
-            .split('.')
-            .all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()));
-    let scheme = if is_local_host(host) || ip {
-        "http"
-    } else {
-        "https"
-    };
+    // The host as a browser reads it: "[::1]:3000" and "127.1:3000" included.
+    let local = url::Url::parse(&format!("http://{url}")).is_ok_and(|u| {
+        matches!(u.host(), Some(url::Host::Ipv4(_) | url::Host::Ipv6(_)))
+            || is_local_host(&host_of(&u))
+    });
+    let scheme = if local { "http" } else { "https" };
     format!("{scheme}://{url}")
 }
 
@@ -332,15 +329,53 @@ async fn set_checked(browser: &Browser, page: &str, r: &str, want: bool) -> Resu
     Ok(())
 }
 
+/// The folder uploads may come from: PROWL_UPLOAD_DIR or the working directory, resolved.
+/// Not a whole drive or the home folder: a client that starts prowl there would expose everything.
+fn upload_root(set: Option<&Path>) -> Result<PathBuf, String> {
+    let home = ["HOME", "USERPROFILE"]
+        .iter()
+        .find_map(|v| std::env::var_os(v).filter(|h| !h.is_empty()))
+        .and_then(|h| std::fs::canonicalize(h).ok());
+    resolve_upload_root(set, home.as_deref())
+}
+
+fn resolve_upload_root(set: Option<&Path>, home: Option<&Path>) -> Result<PathBuf, String> {
+    let wanted = match set {
+        Some(dir) => dir.to_path_buf(),
+        None => std::env::current_dir().map_err(|e| e.to_string())?,
+    };
+    let root = std::fs::canonicalize(&wanted)
+        .map_err(|_| format!("the upload folder {} does not exist", wanted.display()))?;
+    if root.parent().is_none() || home == Some(root.as_path()) {
+        return Err(format!(
+            "uploads are limited to one folder, and {} is too broad (a drive root or the home folder); set PROWL_UPLOAD_DIR to the folder that holds the files",
+            root.display()
+        ));
+    }
+    Ok(root)
+}
+
+/// A file to upload, inside `root`: relative names count from it, links are resolved first.
+fn upload_path(root: &Path, file: &str) -> Result<PathBuf, String> {
+    let path = std::fs::canonicalize(root.join(file))
+        .map_err(|_| format!("no file {}", root.join(file).display()))?;
+    if !path.starts_with(root) {
+        return Err(format!(
+            "{file} is outside the upload folder {}; uploads are limited to it (PROWL_UPLOAD_DIR)",
+            root.display()
+        ));
+    }
+    if !path.is_file() {
+        return Err(format!("no file {}", path.display()));
+    }
+    Ok(path)
+}
+
 async fn upload(browser: &Browser, page: &str, r: &str, files: &[String]) -> Result<(), String> {
-    let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
+    let root = upload_root(browser.upload_dir())?;
     let mut paths = Vec::with_capacity(files.len());
     for file in files {
-        let path = cwd.join(file);
-        if !path.is_file() {
-            return Err(format!("no file {}", path.display()));
-        }
-        paths.push(path.display().to_string());
+        paths.push(upload_path(&root, file)?.display().to_string());
     }
     let found = browser
         .call(
@@ -604,13 +639,15 @@ pub async fn run(browser: &mut Browser, steps: Vec<Step>) -> ToolResult {
 
     let mut out = vec![header(browser, &page).await];
     out.extend(results);
-    out.extend(
-        browser
-            .events_since(start)
-            .into_iter()
-            .map(|e| format!("! {e}")),
-    );
+    let events = browser.events_since(start);
     let problems = browser.problems_since(start);
+    // Events and problems quote the page (console text, dialogs, URLs): the marker comes first.
+    let mut marked = false;
+    if !events.is_empty() || !problems.is_empty() {
+        out.push(UNTRUSTED.into());
+        marked = true;
+    }
+    out.extend(events.into_iter().map(|e| format!("! {e}")));
     if !problems.is_empty() {
         out.push(format!("problems ({}):", problems.len()));
         out.extend(problems.iter().take(20).map(|p| format!("- {p}")));
@@ -625,7 +662,9 @@ pub async fn run(browser: &mut Browser, steps: Vec<Step>) -> ToolResult {
         out.push("(the page could not be read; call read_page)".into());
         return text(out.join("\n"));
     };
-    out.push(UNTRUSTED.into());
+    if !marked {
+        out.push(UNTRUSTED.into());
+    }
     if page != start_page || browser.url(&page) != start_url {
         out.push("page:".into());
         out.push(paginate(&after, 0, NAV_CHARS, "read_page offset="));
@@ -665,5 +704,48 @@ mod tests {
         assert_eq!(target("github.com/RedFoxxo"), "https://github.com/RedFoxxo");
         assert_eq!(target("https://a.test/"), "https://a.test/");
         assert_eq!(target("about:blank"), "about:blank");
+        assert_eq!(target("[::1]:3000/x"), "http://[::1]:3000/x");
+        assert_eq!(target("127.1:3000"), "http://127.1:3000");
+        assert_eq!(target("app.localhost:3000"), "http://app.localhost:3000");
+        assert_eq!(target("localhost@evil.com"), "https://localhost@evil.com");
+    }
+
+    #[test]
+    fn uploads_come_from_one_folder_and_not_from_a_whole_drive_or_the_home_folder() {
+        let root = std::env::temp_dir().join(format!("prowl-upload-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("in")).unwrap();
+        std::fs::write(root.join("in/a.txt"), "a").unwrap();
+        std::fs::write(root.join("secret.txt"), "s").unwrap();
+        let folder = std::fs::canonicalize(root.join("in")).unwrap();
+        assert!(upload_path(&folder, "a.txt").is_ok());
+        assert!(upload_path(&folder, &folder.join("a.txt").display().to_string()).is_ok());
+        let outside = upload_path(&folder, "../secret.txt").unwrap_err();
+        assert!(outside.contains("outside the upload folder"), "{outside}");
+        let absolute = folder.parent().unwrap().join("secret.txt");
+        assert!(upload_path(&folder, &absolute.display().to_string()).is_err());
+        assert!(
+            upload_path(&folder, "missing.txt")
+                .unwrap_err()
+                .starts_with("no file")
+        );
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(root.join("secret.txt"), root.join("in/link.txt")).unwrap();
+            assert!(
+                upload_path(&folder, "link.txt")
+                    .unwrap_err()
+                    .contains("outside")
+            );
+        }
+        let home = std::fs::canonicalize(&root).unwrap();
+        let broad = resolve_upload_root(Some(&root), Some(&home)).unwrap_err();
+        assert!(broad.contains("too broad"), "{broad}");
+        assert!(resolve_upload_root(Some(Path::new("/")), None).is_err());
+        assert_eq!(
+            resolve_upload_root(Some(&folder), Some(&home)).unwrap(),
+            folder
+        );
+        std::fs::remove_dir_all(&root).unwrap();
     }
 }

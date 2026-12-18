@@ -7,7 +7,7 @@
 
 use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, PipeReader, PipeWriter};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 
@@ -116,66 +116,38 @@ fn pass_pipe(command: &mut Command, read: &PipeReader, write: &PipeWriter) -> st
     Ok(())
 }
 
-/// Holds the pid of the prowl process using a profile folder.
+/// The file whose lock says a prowl process uses a profile folder. It also holds that
+/// process's pid, for people looking at it.
 pub const LOCK_FILE: &str = "prowl.lock";
 
-/// Takes a profile folder for this process: the lock file, or None when a running prowl
-/// process holds it. A lock left by a process that is gone (a crash) is taken over.
-pub fn lock_profile(dir: &Path) -> Result<Option<PathBuf>, String> {
+/// A profile folder held by this process: the operating system's lock on `prowl.lock`,
+/// released when this is dropped or the process ends, however it ends.
+pub struct ProfileLock {
+    _file: std::fs::File,
+}
+
+/// Takes a profile folder for this process, or None when another running prowl holds it.
+/// The lock belongs to the open file, so a crash frees it and a reused pid cannot keep it.
+pub fn lock_profile(dir: &Path) -> Result<Option<ProfileLock>, String> {
+    use std::io::Write;
     std::fs::create_dir_all(dir).map_err(|e| format!("could not create {}: {e}", dir.display()))?;
-    let file = dir.join(LOCK_FILE);
-    let mine = std::process::id().to_string();
-    let created = std::fs::OpenOptions::new()
+    let path = dir.join(LOCK_FILE);
+    let failed = |e: std::io::Error| format!("could not lock {}: {e}", path.display());
+    let mut file = std::fs::OpenOptions::new()
         .write(true)
-        .create_new(true)
-        .open(&file)
-        .and_then(|mut f| std::io::Write::write_all(&mut f, mine.as_bytes()));
-    if created.is_ok() {
-        return Ok(Some(file));
+        .create(true)
+        .truncate(false)
+        .open(&path)
+        .map_err(failed)?;
+    match file.try_lock() {
+        Ok(()) => {}
+        Err(std::fs::TryLockError::WouldBlock) => return Ok(None),
+        Err(std::fs::TryLockError::Error(e)) => return Err(failed(e)),
     }
-    let holder: u32 = std::fs::read_to_string(&file)
-        .ok()
-        .and_then(|t| t.trim().parse().ok())
-        .unwrap_or(0);
-    if holder > 0 && holder != std::process::id() && running(holder) {
-        return Ok(None);
-    }
-    std::fs::write(&file, mine).map_err(|e| format!("could not write {}: {e}", file.display()))?;
-    Ok(Some(file))
-}
-
-/// Whether a process with this id runs (one we may not signal runs too).
-#[cfg(unix)]
-pub fn running(pid: u32) -> bool {
-    let Ok(pid) = libc::pid_t::try_from(pid) else {
-        return false;
-    };
-    // SAFETY: signal 0 only checks that the process exists.
-    unsafe {
-        libc::kill(pid, 0) == 0
-            || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
-    }
-}
-
-#[cfg(windows)]
-pub fn running(pid: u32) -> bool {
-    use windows_sys::Win32::Foundation::{
-        CloseHandle, ERROR_ACCESS_DENIED, GetLastError, STILL_ACTIVE,
-    };
-    use windows_sys::Win32::System::Threading::{
-        GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
-    };
-    // SAFETY: the handle is checked and closed; the exit code is written into a local.
-    unsafe {
-        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
-        if handle.is_null() {
-            return GetLastError() == ERROR_ACCESS_DENIED;
-        }
-        let mut code = 0u32;
-        let alive = GetExitCodeProcess(handle, &mut code) != 0 && code == STILL_ACTIVE as u32;
-        CloseHandle(handle);
-        alive
-    }
+    file.set_len(0).map_err(failed)?;
+    file.write_all(std::process::id().to_string().as_bytes())
+        .map_err(failed)?;
+    Ok(Some(ProfileLock { _file: file }))
 }
 
 #[cfg(test)]
@@ -183,23 +155,17 @@ mod tests {
     use super::*;
 
     #[test]
-    fn takes_a_free_or_abandoned_lock_and_leaves_a_live_one() {
+    fn leaves_a_held_lock_alone_and_takes_it_once_released() {
         let dir = std::env::temp_dir().join(format!("prowl-lock-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        let lock = lock_profile(&dir).unwrap().unwrap();
-        assert_eq!(
-            std::fs::read_to_string(&lock).unwrap(),
-            std::process::id().to_string()
-        );
-        // A pid no process has: taken over.
-        std::fs::write(&lock, "999999999").unwrap();
-        assert!(lock_profile(&dir).unwrap().is_some());
-        // A running process (the test runner's parent stands in for another prowl): left alone.
-        #[cfg(unix)]
-        {
-            std::fs::write(&lock, unsafe { libc::getppid() }.to_string()).unwrap();
-            assert!(lock_profile(&dir).unwrap().is_none());
-        }
+        let held = lock_profile(&dir).unwrap().unwrap();
+        // Another prowl (here: another open file) finds it taken, wherever its pid points.
+        assert!(lock_profile(&dir).unwrap().is_none());
+        drop(held);
+        // A file left behind with the pid of a process that is gone does not hold anything.
+        std::fs::write(dir.join(LOCK_FILE), "999999999").unwrap();
+        let taken = lock_profile(&dir).unwrap().unwrap();
+        drop(taken);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

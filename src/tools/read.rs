@@ -117,7 +117,10 @@ pub async fn logs(browser: &mut Browser, request: LogsRequest) -> Result<ToolRes
                 "No requests{matching} since the page loaded."
             )));
         }
-        return Ok(text(paginate(&lines, request.offset)));
+        return Ok(text(format!(
+            "{UNTRUSTED}\n{}",
+            paginate(&lines, request.offset)
+        )));
     }
     let mut lines = browser.events_since(since);
     lines.extend(
@@ -133,7 +136,7 @@ pub async fn logs(browser: &mut Browser, request: LogsRequest) -> Result<ToolRes
         )));
     }
     Ok(text(format!(
-        "{}\n({count} requests since the page loaded; network: true lists them)",
+        "{UNTRUSTED}\n{}\n({count} requests since the page loaded; network: true lists them)",
         paginate(&lines, request.offset)
     )))
 }

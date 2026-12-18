@@ -20,8 +20,10 @@ Releases are listed in [CHANGELOG.md](CHANGELOG.md).
 
 ## ✨ Why prowl
 
-- 🏠 **Local apps open freely:** `localhost`, `127.0.0.1`, `*.localhost` and
-  `::1`, on any port.
+- 🏠 **Local apps open freely:** `localhost`, `*.localhost`, all of
+  `127.0.0.0/8` (`127.0.0.1`), `0.0.0.0` and `::1`, on any port. Other ways of
+  writing a local address, such as `[::ffff:127.0.0.1]` or `[::]`, are treated
+  as another site.
 - 🛂 **Every other site needs your yes.** The assistant must call
   `grant_site`, which your client asks you to approve. The site and its
   subdomains then stay allowed until the session ends. The check runs inside
@@ -111,6 +113,15 @@ folder on your `PATH` and rename it to `prowl` (`prowl.exe` on Windows):
 On Linux and macOS, make it executable: `chmod +x prowl`. Then run
 `prowl install` once, or let the first page download the browser.
 
+Every release file carries a GitHub build attestation, which proves it was
+built by this repository's release workflow. Check one with the GitHub CLI:
+
+```sh
+gh attestation verify prowl-linux-x64 --repo RedFoxxo/prowl
+```
+
+`SHA256SUMS` in the release lists the checksums too.
+
 ### From source or Docker
 
 - 🦀 With Rust: `cargo install prowl-mcp --locked` (the crate is `prowl-mcp`;
@@ -143,6 +154,7 @@ like), which desktop distributions have.
 | `PROWL_HEADED` | off | `1` starts with the browser window shown |
 | `PROWL_PROFILE_DIR` | `~/.prowl/profile` | Browser profile kept between sessions (logins, cookies) |
 | `PROWL_DOWNLOADS_DIR` | `~/.prowl/downloads` | Where downloads are saved; a name already there gets ` (1)` |
+| `PROWL_UPLOAD_DIR` | the working directory | The only folder `act_page` `upload` may read files from (links are resolved first). `/` and your home folder are refused as that folder: set it when your client starts prowl there |
 | `PROWL_HOME` | `~/.prowl` | prowl's folder: the browser, and the default profile and downloads folders |
 
 The profile is prowl's own, never your personal browser. If another prowl
@@ -213,7 +225,12 @@ list on every request.
 - Content inside iframes isn't read or acted on; the frame is listed. Iframes
   from sites you haven't allowed aren't loaded at all.
 - Images, scripts, styles and API calls a page makes to other servers are not
-  checked, otherwise most sites break. Only pages and iframes are.
+  checked, otherwise most sites break. Only pages and iframes are. That also
+  leaves WebSockets, workers, `sendBeacon`, `<a ping>`, `<link rel=prefetch>`
+  and `preconnect` or `dns-prefetch` hints (which reveal the host name to
+  DNS), so a page you opened can still contact other servers; prerendering a
+  page of a site that is not allowed is blocked. Downloads, forms, `<object>`,
+  `<embed>` and `<meta refresh>` navigations are checked.
 - Some sites (for example npmjs.com behind Cloudflare) show a bot check to a
   hidden browser. Use `show`, pass the check in the window, then go on.
 - `exec_script` runs with the page's own network access, so it can reach any
@@ -222,9 +239,14 @@ list on every request.
   assistant. prowl marks page content as data, and the consent rule keeps it
   from opening new sites, but it doesn't stop an assistant from acting on an
   allowed site. Keep approval prompts on for anything that matters.
-- Chrome runs without its sandbox (`--no-sandbox`), as Playwright starts it:
-  the sandbox fails on systems that restrict user namespaces, such as Ubuntu
-  24.04.
+- Chrome keeps its sandbox on. Where it cannot start (as root, in many
+  containers, on systems that restrict user namespaces such as Ubuntu 24.04),
+  prowl starts it again without the sandbox and says so in each answer.
+- `PROWL_ALLOW` entries that are not one site (for example `com`) are ignored,
+  and prowl says so when it starts. A grant of `github.io` or `co.uk` covers
+  every site below it: grant the site you mean.
+- If a page's process crashes, its tab is closed and the next step opens a new
+  one.
 
 ## License
 

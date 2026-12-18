@@ -442,6 +442,7 @@ mod tests {
             crate::browser::Options {
                 profile_dir: None,
                 downloads_dir: None,
+                upload_dir: None,
                 headed: false,
                 args: Vec::new(),
                 screen: None,

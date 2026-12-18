@@ -44,7 +44,10 @@ it are in `src/fetch.rs`.
    lists it with the zip URLs (`downloads.chrome`, one per platform). Only
    move forward: a profile a newer Chrome has opened cannot be opened by an
    older one, so going back breaks every user's saved logins.
-2. Compute the five checksums:
+2. Compute the five checksums. `scripts/pin-chrome.sh` does steps 1 to 3 (it
+   moves `src/fetch.rs` to the Stable version; `--check` downloads the five
+   zips of the pinned version and compares them, which a weekly workflow
+   (`.github/workflows/upstream.yml`) also does). By hand:
 
    ```sh
    v=159.0.8154.112
@@ -173,6 +176,7 @@ Environment variables JSON schema:
     "PROWL_HEADED": { "type": "string", "description": "1 starts with the browser window shown" },
     "PROWL_PROFILE_DIR": { "type": "string", "description": "Browser profile kept between sessions: logins, cookies (default <PROWL_HOME>/profile)" },
     "PROWL_DOWNLOADS_DIR": { "type": "string", "description": "Where downloads are saved (default <PROWL_HOME>/downloads)" },
+    "PROWL_UPLOAD_DIR": { "type": "string", "description": "The only folder act_page upload may read files from (default: the working directory)" },
     "PROWL_HOME": { "type": "string", "description": "Folder for the browser prowl downloads and its default profile and downloads folders (default ~/.prowl)" }
   }
 }

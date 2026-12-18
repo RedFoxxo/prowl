@@ -1,5 +1,5 @@
 //! Settings from the environment: PROWL_ALLOW, PROWL_HEADED, PROWL_PROFILE_DIR,
-//! PROWL_DOWNLOADS_DIR, and PROWL_HOME for the defaults of the two folders.
+//! PROWL_DOWNLOADS_DIR, PROWL_UPLOAD_DIR, and PROWL_HOME for the defaults of the two folders.
 
 use std::path::PathBuf;
 
@@ -8,6 +8,8 @@ pub struct Config {
     pub profile_dir: PathBuf,
     /// Where downloaded files are saved.
     pub downloads_dir: PathBuf,
+    /// The only folder `upload` may take files from; None means the working directory.
+    pub upload_dir: Option<PathBuf>,
     /// Start with the browser window shown instead of hidden.
     pub headed: bool,
     /// Sites always allowed besides local hosts, e.g. a dev or staging server.
@@ -28,6 +30,7 @@ impl Config {
                 .map_or_else(|| home.join("profile"), PathBuf::from),
             downloads_dir: set("PROWL_DOWNLOADS_DIR")
                 .map_or_else(|| home.join("downloads"), PathBuf::from),
+            upload_dir: set("PROWL_UPLOAD_DIR").map(PathBuf::from),
             headed,
             allow: var("PROWL_ALLOW")
                 .unwrap_or_default()
@@ -49,6 +52,7 @@ mod tests {
             "PROWL_ALLOW" => Some("staging.example.com, https://dev.example.org:8443;".into()),
             "PROWL_HEADED" => Some(" Yes ".into()),
             "PROWL_DOWNLOADS_DIR" => Some("  ".into()),
+            "PROWL_UPLOAD_DIR" => Some(" /srv/files ".into()),
             _ => None,
         };
         let config = Config::load(env, PathBuf::from("/h"));
@@ -59,5 +63,6 @@ mod tests {
         assert!(config.headed);
         assert_eq!(config.profile_dir, PathBuf::from("/h/profile"));
         assert_eq!(config.downloads_dir, PathBuf::from("/h/downloads"));
+        assert_eq!(config.upload_dir, Some(PathBuf::from("/srv/files")));
     }
 }

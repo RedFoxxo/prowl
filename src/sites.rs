@@ -31,7 +31,7 @@ fn is_loopback_v4(host: &str) -> bool {
 }
 
 /// A URL's host without IPv6 brackets or a trailing dot, lower case.
-fn host_of(url: &Url) -> String {
+pub fn host_of(url: &Url) -> String {
     let host = url.host_str().unwrap_or("");
     let host = host.strip_prefix('[').unwrap_or(host);
     let host = host.strip_suffix(']').unwrap_or(host);
@@ -67,32 +67,48 @@ pub fn normalize_site(input: &str) -> Option<String> {
     Some(host_of(&url)).filter(|h| !h.is_empty())
 }
 
+/// A site that grants and PROWL_ALLOW accept: the site normalized, or why not.
+fn accepted_site(input: &str) -> Result<String, String> {
+    let Some(site) = normalize_site(input) else {
+        return Err(format!(
+            "\"{input}\" is not a site (use a host such as example.com or a URL)"
+        ));
+    };
+    // A site is one site, not a whole top-level domain such as "com".
+    if !is_local_host(&site) && !site.contains('.') && !site.contains(':') {
+        return Err(format!(
+            "\"{site}\" is a whole top-level domain; name one site, such as example.{site}"
+        ));
+    }
+    Ok(site)
+}
+
 pub struct Sites {
     always: Vec<String>,
+    /// PROWL_ALLOW entries that are not sites, with why; they allow nothing.
+    dropped: Vec<String>,
     granted: Vec<String>,
 }
 
 impl Sites {
     pub fn new(always: &[String]) -> Self {
-        Sites {
-            always: always.iter().filter_map(|s| normalize_site(s)).collect(),
+        let mut sites = Sites {
+            always: Vec::new(),
+            dropped: Vec::new(),
             granted: Vec::new(),
+        };
+        for input in always {
+            match accepted_site(input) {
+                Ok(site) => sites.always.push(site),
+                Err(why) => sites.dropped.push(why),
+            }
         }
+        sites
     }
 
     /// Grants a site for this session; the site normalized, or why not.
     pub fn grant(&mut self, input: &str) -> Result<String, String> {
-        let Some(site) = normalize_site(input) else {
-            return Err(format!(
-                "\"{input}\" is not a site (use a host such as example.com or a URL)"
-            ));
-        };
-        // A grant names one site, not a whole top-level domain such as "com".
-        if !is_local_host(&site) && !site.contains('.') && !site.contains(':') {
-            return Err(format!(
-                "\"{site}\" is a whole top-level domain; name one site, such as example.{site}"
-            ));
-        }
+        let site = accepted_site(input)?;
         if !self.granted.contains(&site) {
             self.granted.push(site.clone());
         }
@@ -105,6 +121,11 @@ impl Sites {
 
     pub fn always(&self) -> &[String] {
         &self.always
+    }
+
+    /// Why each PROWL_ALLOW entry that is not a site was left out.
+    pub fn dropped(&self) -> &[String] {
+        &self.dropped
     }
 
     /// May a page be loaded from this URL?
@@ -197,6 +218,39 @@ mod tests {
         assert!(sites.grant("*.com").is_err());
         assert!(sites.grant("file:///tmp").is_err());
         assert!(sites.granted().is_empty());
+    }
+
+    #[test]
+    fn leaves_out_allowed_entries_that_are_not_one_site_and_says_so() {
+        let sites = Sites::new(&["com".into(), "ftp://x.test".into(), "ok.example.com".into()]);
+        assert_eq!(sites.always(), ["ok.example.com"]);
+        assert_eq!(sites.dropped().len(), 2, "{:?}", sites.dropped());
+        assert!(sites.dropped()[0].contains("top-level domain"));
+        assert!(!sites.allows("https://anything.com/"));
+    }
+
+    #[test]
+    fn reads_hosts_the_way_a_browser_does() {
+        let sites = Sites::new(&[]);
+        for url in [
+            "http://127.1/",
+            "http://0x7f.1/",
+            "http://localhost./",
+            "http://LOCALHOST:3000/",
+            "http://[::1]/",
+        ] {
+            assert!(sites.allows(url), "{url}");
+        }
+        // Not local, so not open: a refusal is the safe side. Chrome writes the first as [::ffff:7f00:1].
+        for url in [
+            "http://[::ffff:127.0.0.1]/",
+            "http://[::]/",
+            "http://localhost@evil.com/",
+            "http://evil.com\\@localhost/",
+            "http://xn--e1afmkfd.xn--p1ai/",
+        ] {
+            assert!(!sites.allows(url), "{url}");
+        }
     }
 
     #[test]

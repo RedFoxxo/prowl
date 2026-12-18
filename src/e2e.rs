@@ -6,7 +6,7 @@
 //!
 //! They use prowl's own browser, downloaded into PROWL_HOME on first use.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -103,6 +103,42 @@ fn page(
         "/embed" => html(format!(
             r#"<!doctype html><title>Embed</title><h1>Embed</h1><iframe title="Other" src="http://site.test:{port}/page"></iframe>"#
         )),
+        // Ways a page can try to reach other.test (never allowed in these tests).
+        "/probe/form" => html(format!(
+            r#"<!doctype html><title>Probe</title><form method="post" action="http://other.test:{port}/sink"><button>Send form</button></form>"#
+        )),
+        "/probe/download" => html(format!(
+            r#"<!doctype html><title>Probe</title><a download="x.txt" href="http://other.test:{port}/file">Get file</a>"#
+        )),
+        "/probe/object" => html(format!(
+            r#"<!doctype html><title>Probe</title><object data="http://other.test:{port}/page"></object><embed src="http://other.test:{port}/page">"#
+        )),
+        "/probe/meta" => html(format!(
+            r#"<!doctype html><title>Probe</title><meta http-equiv="refresh" content="0;url=http://other.test:{port}/page">"#
+        )),
+        "/probe/prerender" => html(format!(
+            r#"<!doctype html><title>Probe</title><script type="speculationrules">{{"prerender":[{{"source":"list","urls":["http://other.test:{port}/page"]}}]}}</script><h1>Prerendering</h1>"#
+        )),
+        "/probe/preconnect" => html(format!(
+            r#"<!doctype html><title>Probe</title><link rel="preconnect" href="http://other.test:{port}"><link rel="dns-prefetch" href="http://other.test:{port}"><h1>Preconnecting</h1>"#
+        )),
+        // A frame on a granted site that tries to leave for other.test.
+        "/probe/embedaway" => html(format!(
+            r#"<!doctype html><title>Probe</title><iframe title="Away" src="http://site.test:{port}/probe/frameaway"></iframe>"#
+        )),
+        "/probe/frameaway" => html(format!(
+            r#"<!doctype html><script>location = 'http://other.test:{port}/page'</script>"#
+        )),
+        "/probe/uploader" => html(r#"<!doctype html><title>Upload</title><input type="file" id="f" aria-label="Attach">"#.into()),
+        "/probe/inline" => html(
+            r#"<!doctype html><title>Inline</title><h1>Inline frames</h1><iframe title="Data" src="data:text/html,<p>from data</p>"></iframe><iframe title="Srcdoc" srcdoc="<p>from srcdoc</p>"></iframe>
+<script>
+const url = URL.createObjectURL(new Blob(['<p>from blob</p>'], { type: 'text/html' }))
+const f = document.createElement('iframe'); f.title = 'Blob'; f.src = url; document.body.append(f)
+const a = document.createElement('a'); a.href = url; a.download = 'blob.html'; a.textContent = 'Save blob'; document.body.append(a)
+</script>"#
+                .into(),
+        ),
         "/rerender" => html(
             r#"<!doctype html><title>Rerender</title><div id="box"><button id="b">Old</button></div>
 <script>b.onclick = () => { box.innerHTML = '<button>New</button>' }</script>"#
@@ -170,6 +206,7 @@ struct Setup {
     allow: Vec<String>,
     profile_dir: Option<PathBuf>,
     downloads_dir: Option<PathBuf>,
+    upload_dir: Option<PathBuf>,
     no_screen: bool,
 }
 
@@ -180,8 +217,10 @@ fn test_browser(setup: Setup) -> Browser {
         Options {
             profile_dir: setup.profile_dir,
             downloads_dir: setup.downloads_dir,
+            upload_dir: setup.upload_dir,
             headed: false,
             args: vec![
+                "--no-sandbox".into(),
                 "--host-resolver-rules=MAP * 127.0.0.1".into(),
                 "--disable-features=HttpsUpgrades,HttpsFirstBalancedModeAutoEnable".into(),
             ],
@@ -289,6 +328,11 @@ scenario!(
         assert!(text.contains("✓ click"), "{text}");
         assert!(text.contains("+ Saved!"), "{text}");
         assert!(text.contains("console error: boom"), "{text}");
+        // What the page wrote (console text) comes after the warning that it is data.
+        let marker = text
+            .find(tools::UNTRUSTED)
+            .unwrap_or_else(|| panic!("{text}"));
+        assert!(marker < text.find("console error: boom").unwrap(), "{text}");
         assert!(text.contains("POST /api/fail → 500 (request #"), "{text}");
         // Chrome's own "Failed to load resource" console line would say the same thing twice.
         assert!(!text.contains("Failed to load resource"), "{text}");
@@ -730,6 +774,7 @@ scenario!(
         .await;
         let problems = call(&mut b, "read_logs", json!({})).await.text();
         assert!(problems.contains("console error: boom"), "{problems}");
+        assert!(problems.starts_with(tools::UNTRUSTED), "{problems}");
         let id: u64 = problems
             .split("request #")
             .nth(1)
@@ -818,22 +863,13 @@ scenario!(runs_a_script_in_the_page_and_returns_its_value, |site| {
     b.close().await;
 });
 
-fn lock_holder(dir: &Path) -> String {
-    std::fs::read_to_string(dir.join("prowl.lock")).unwrap_or_default()
-}
-
 scenario!(
     uses_a_fresh_profile_while_another_running_prowl_holds_the_profile,
     |site| {
         let dir = scratch("profile");
-        #[cfg(unix)]
         {
-            // The test runner's parent process stands in for another prowl session.
-            std::fs::write(
-                dir.join("prowl.lock"),
-                unsafe { libc::getppid() }.to_string(),
-            )
-            .unwrap();
+            // Another prowl session: it holds the profile folder's lock.
+            let other = crate::process::lock_profile(&dir).unwrap().unwrap();
             let mut b = test_browser(Setup {
                 profile_dir: Some(dir.clone()),
                 ..Setup::default()
@@ -844,8 +880,9 @@ scenario!(
                 "{held}"
             );
             b.close().await;
+            drop(other);
         }
-        // A lock left by a process that is gone is taken over, and released on close.
+        // A lock file left by a process that is gone holds nothing; the lock is released on close.
         std::fs::write(dir.join("prowl.lock"), "999999999").unwrap();
         let mut b = test_browser(Setup {
             profile_dir: Some(dir.clone()),
@@ -853,9 +890,9 @@ scenario!(
         });
         let taken = act(&mut b, json!([{ "do": "goto", "url": site.local("/app") }])).await;
         assert!(!taken.contains("Another prowl session"), "{taken}");
-        assert_eq!(lock_holder(&dir), std::process::id().to_string());
+        assert!(crate::process::lock_profile(&dir).unwrap().is_none());
         b.close().await;
-        assert!(!dir.join("prowl.lock").exists());
+        assert!(crate::process::lock_profile(&dir).unwrap().is_some());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 );
@@ -866,4 +903,246 @@ scenario!(says_how_to_start_when_no_page_is_open, |site| {
     assert!(answer.is_error);
     assert!(answer.text().contains("act_page"));
     let _ = &site;
+});
+
+/// What the fixture server heard for `host`: for a blocked host, the answer must be nothing.
+fn reached(site: &Site, host: &str) -> Vec<String> {
+    site.requests()
+        .into_iter()
+        .filter(|r| r.starts_with(&format!("{host} ")))
+        .collect()
+}
+
+scenario!(
+    never_sends_a_form_post_to_a_site_that_is_not_allowed,
+    |site| {
+        let mut b = test_browser(Setup::default());
+        site.clear();
+        let page = act(
+            &mut b,
+            json!([{ "do": "goto", "url": site.local("/probe/form") }]),
+        )
+        .await;
+        let sent = act(
+            &mut b,
+            json!([
+                { "do": "click", "ref": ref_of(&page, r#"button "Send form""#) },
+                { "do": "wait", "ms": 500 },
+            ]),
+        )
+        .await;
+        assert!(sent.contains("blocked http://other.test"), "{sent}");
+        assert_eq!(reached(&site, "other.test"), Vec::<String>::new());
+        b.close().await;
+    }
+);
+
+scenario!(never_downloads_from_a_site_that_is_not_allowed, |site| {
+    let dir = scratch("blocked-downloads");
+    let mut b = test_browser(Setup {
+        downloads_dir: Some(dir.clone()),
+        ..Setup::default()
+    });
+    site.clear();
+    let page = act(
+        &mut b,
+        json!([{ "do": "goto", "url": site.local("/probe/download") }]),
+    )
+    .await;
+    let clicked = act(
+        &mut b,
+        json!([
+            { "do": "click", "ref": ref_of(&page, r#"link "Get file""#) },
+            { "do": "wait", "ms": 500 },
+        ]),
+    )
+    .await;
+    assert!(clicked.contains("blocked http://other.test"), "{clicked}");
+    assert!(!clicked.contains("downloaded"), "{clicked}");
+    assert_eq!(reached(&site, "other.test"), Vec::<String>::new());
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+    b.close().await;
+    std::fs::remove_dir_all(&dir).unwrap();
+});
+
+scenario!(
+    never_loads_object_embed_or_meta_refresh_targets_that_are_not_allowed,
+    |site| {
+        let mut b = test_browser(Setup::default());
+        site.clear();
+        for path in ["/probe/object", "/probe/meta"] {
+            let text = act(&mut b, json!([{ "do": "goto", "url": site.local(path) }])).await;
+            assert!(text.contains("blocked"), "{path}: {text}");
+            assert_eq!(reached(&site, "other.test"), Vec::<String>::new(), "{path}");
+        }
+        b.close().await;
+    }
+);
+
+scenario!(
+    never_prerenders_or_preconnects_to_a_site_that_is_not_allowed,
+    |site| {
+        let mut b = test_browser(Setup::default());
+        for (path, heading) in [
+            ("/probe/prerender", "# Prerendering"),
+            ("/probe/preconnect", "# Preconnecting"),
+        ] {
+            site.clear();
+            let text = act(&mut b, json!([{ "do": "goto", "url": site.local(path) }])).await;
+            assert!(text.contains(heading), "{text}");
+            // Speculation starts a moment after the load.
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            assert_eq!(reached(&site, "other.test"), Vec::<String>::new(), "{path}");
+        }
+        b.close().await;
+    }
+);
+
+scenario!(
+    stops_a_frame_on_a_granted_site_from_navigating_to_one_that_is_not,
+    |site| {
+        let mut b = test_browser(Setup::default());
+        site.clear();
+        call(&mut b, "grant_site", json!({ "site": "site.test" })).await;
+        let text = act(
+            &mut b,
+            json!([{ "do": "goto", "url": site.local("/probe/embedaway") }]),
+        )
+        .await;
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert!(
+            site.requests()
+                .contains(&"site.test /probe/frameaway".to_string()),
+            "the frame did load: {text} {:?}",
+            site.requests()
+        );
+        assert_eq!(reached(&site, "other.test"), Vec::<String>::new());
+        let events = call(&mut b, "read_logs", json!({})).await.text();
+        assert!(
+            events.contains("blocked iframe http://other.test"),
+            "{events}"
+        );
+        b.close().await;
+    }
+);
+
+scenario!(
+    loads_data_srcdoc_and_blob_frames_and_saves_a_blob_download_of_a_local_app,
+    |site| {
+        let dir = scratch("blob-downloads");
+        let mut b = test_browser(Setup {
+            downloads_dir: Some(dir.clone()),
+            ..Setup::default()
+        });
+        let page = act(
+            &mut b,
+            json!([{ "do": "goto", "url": site.local("/probe/inline") }]),
+        )
+        .await;
+        assert!(!page.contains("blocked"), "{page}");
+        let read = read(&mut b).await;
+        assert!(read.contains("Save blob"), "{read}");
+        // The frames' documents did load: nothing was refused, and a blob frame is shown by its title.
+        for title in ["Data", "Srcdoc", "Blob"] {
+            assert!(read.contains(&format!("\"{title}\"")), "{title}: {read}");
+        }
+        let saved = act(
+            &mut b,
+            json!([{ "do": "click", "ref": ref_of(&read, r#"link "Save blob""#) }]),
+        )
+        .await;
+        assert!(saved.contains("downloaded blob.html"), "{saved}");
+        assert!(!saved.contains("blocked"), "{saved}");
+        b.close().await;
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+);
+
+scenario!(
+    does_not_use_a_tab_whose_guard_could_not_be_turned_on,
+    |site| {
+        let mut b = test_browser(Setup::default());
+        site.clear();
+        b.break_guard();
+        let started = Instant::now();
+        let text = act(&mut b, json!([{ "do": "goto", "url": site.local("/app") }])).await;
+        assert!(
+            text.contains("could not be set up") || text.contains("could not be guarded"),
+            "{text}"
+        );
+        assert!(!text.contains("# Orders"), "{text}");
+        assert!(started.elapsed() < Duration::from_secs(20));
+        // Nothing was loaded by a tab that ran without the interception.
+        assert!(site.requests().is_empty(), "{:?}", site.requests());
+        b.close().await;
+    }
+);
+
+scenario!(takes_uploads_only_from_the_upload_folder, |site| {
+    let dir = scratch("uploads");
+    let outside = scratch("uploads-outside");
+    std::fs::write(dir.join("a.txt"), "a").unwrap();
+    std::fs::write(outside.join("secret.txt"), "s").unwrap();
+    let mut b = test_browser(Setup {
+        upload_dir: Some(dir.clone()),
+        ..Setup::default()
+    });
+    let page = act(
+        &mut b,
+        json!([{ "do": "goto", "url": site.local("/probe/uploader") }]),
+    )
+    .await;
+    let input = ref_of(&page, "Attach");
+    let step = |file: String| json!([{ "do": "upload", "ref": input, "files": [file] }]);
+    let ok = act(&mut b, step("a.txt".into())).await;
+    assert!(ok.contains("✓ upload"), "{ok}");
+    let absolute = act(
+        &mut b,
+        step(outside.join("secret.txt").display().to_string()),
+    )
+    .await;
+    assert!(
+        absolute.contains("✗ upload") && absolute.contains("outside"),
+        "{absolute}"
+    );
+    let parent = act(
+        &mut b,
+        step(format!(
+            "../{}/secret.txt",
+            outside.file_name().unwrap().to_string_lossy()
+        )),
+    )
+    .await;
+    assert!(
+        parent.contains("✗ upload") && parent.contains("outside"),
+        "{parent}"
+    );
+    b.close().await;
+    std::fs::remove_dir_all(&dir).unwrap();
+    std::fs::remove_dir_all(&outside).unwrap();
+});
+
+scenario!(opens_a_fresh_tab_after_the_page_crashed, |site| {
+    let mut b = test_browser(Setup::default());
+    let page = act(&mut b, json!([{ "do": "goto", "url": site.local("/app") }])).await;
+    assert!(page.contains("# Orders"), "{page}");
+    let tab = b.page().await.unwrap();
+    let crash = b.call(&tab, "Page.crash", json!({}));
+    let _ = tokio::time::timeout(Duration::from_millis(500), crash).await;
+    let gone = b
+        .wait(Duration::from_secs(5), |s| {
+            s.tab(&tab).is_none().then_some(())
+        })
+        .await;
+    assert!(gone.is_some(), "the crashed tab is still listed");
+    let started = Instant::now();
+    let again = act(&mut b, json!([{ "do": "goto", "url": site.local("/app") }])).await;
+    assert!(again.contains("# Orders"), "{again}");
+    assert!(
+        b.events_since(0).iter().any(|e| e.contains("crashed")),
+        "{:?}",
+        b.events_since(0)
+    );
+    assert!(started.elapsed() < Duration::from_secs(15));
+    b.close().await;
 });

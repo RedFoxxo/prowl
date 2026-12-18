@@ -28,22 +28,30 @@ This is the reason prowl exists. Every change must keep it:
 - The check is in the browser, before any request leaves it, for pages and
   iframes alike. The browser session and every tab and iframe session
   auto-attach new targets paused (`waitForDebuggerOnStart`, flat sessions).
-  Each new target gets `Fetch.enable` for its `Document` requests before
-  `Runtime.runIfWaitingForDebugger`, so its first load, every redirect hop and
-  every later navigation pauses in `Fetch.requestPaused` and is continued or
-  failed (`BlockedByClient`). A popup's tab that only ever tried to show a
-  blocked page is closed again.
+  Each new target that can show a page (a page, an iframe, anything but a
+  worker, shared worker, service worker or worklet) gets `Fetch.enable` for its
+  `Document` requests before `Runtime.runIfWaitingForDebugger`, so its first
+  load, every redirect hop and every later navigation pauses in
+  `Fetch.requestPaused` and is continued or failed (`BlockedByClient`). The
+  guard fails closed: when `Fetch.enable` errors the target is not resumed and
+  its tab is closed (`refuse_unguarded`), and `Browser::guarded` never hands out
+  such a tab. A popup's tab that only ever tried to show a blocked page is
+  closed again.
 - `Page.frameNavigated` sends a page that got there anyway to `about:blank`,
   and `act_page` refuses `goto` before loading.
 - Tests check the fixture server never got a request for a blocked host.
-- One process per profile: `prowl.lock` in the profile folder holds the pid.
-  A second session runs in memory and says so; a lock whose process is gone
-  is taken over.
+- One process per profile: an OS lock (`File::try_lock`) on `prowl.lock` in the
+  profile folder; the pid in it is only for people. A second session runs in
+  memory and says so; a crash frees the lock.
 - `grant_site` is the only `grant_` tool. Clients ask the user before it runs;
   its description tells the assistant to call it only after the user agreed.
 - Non-web schemes (`file:`, `data:`, `chrome:` …) are never opened.
 - Subresources (images, scripts, XHR) are not gated, otherwise sites break;
-  `exec_script` is not gated either, so it is denied by default.
+  `exec_script` is not gated either, so it is denied by default. `<link
+  rel=prefetch>`, WebSockets, beacons and preconnect hints are not gated
+  either (README "Limits"); a Fetch pattern cannot tell prefetch from `fetch()`.
+- `upload` reads only inside `PROWL_UPLOAD_DIR` (default: the working
+  directory), links resolved; `/` and the home folder are refused as that root.
 - No debugging port: Chrome talks over the pipe only (`--remote-debugging-pipe`
   on fds 3 and 4, `--remote-debugging-io-pipes` with inherited handles on
   Windows).
@@ -82,8 +90,8 @@ Testing and releasing: `DEVELOPMENT.md`.
 ```
 src/
   main.rs       `prowl` (stdio server; closes the browser on exit or SIGTERM), `prowl install`, --version, --help
-  mcp.rs        MCP over stdio by hand: initialize (2025-11-25 and earlier) or per-request _meta (2026-07-28), server/discover, ping, tools/list, tools/call; one call at a time
-  config.rs     PROWL_ALLOW, PROWL_HEADED, PROWL_PROFILE_DIR, PROWL_DOWNLOADS_DIR (defaults under PROWL_HOME)
+  mcp.rs        MCP over stdio by hand (notifications/cancelled aborts the call, unanswered): initialize (2025-11-25 and earlier) or per-request _meta (2026-07-28), server/discover, ping, tools/list, tools/call; one call at a time
+  config.rs     PROWL_ALLOW, PROWL_HEADED, PROWL_PROFILE_DIR, PROWL_DOWNLOADS_DIR, PROWL_UPLOAD_DIR (defaults under PROWL_HOME)
   sites.rs      which sites may open: local, always allowed, granted
   fetch.rs      the pinned Chrome for Testing: version, SHA-256 per system, download and unpack into PROWL_HOME
   process.rs    starting Chrome with the debugging pipe; the profile lock

@@ -9,7 +9,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
@@ -37,8 +37,9 @@ const SHARED_PROFILE: &str = "Another prowl session is using the browser profile
 /// What a navigation may take before the step fails.
 const NAVIGATION: Duration = Duration::from_secs(30);
 
-/// Chrome's switches, as Playwright 1.64.1 starts Chromium: no first-run screens, no
-/// background traffic, no throttling of hidden tabs, popups allowed (they are guarded).
+/// Chrome's switches, as Playwright starts Chromium: no first-run screens, no background
+/// traffic, no throttling of hidden tabs, popups allowed (they are guarded). Chrome's
+/// sandbox stays on unless it cannot run (see `Browser::sandbox_off`).
 const SWITCHES: &[&str] = &[
     "--disable-field-trial-config",
     "--disable-background-networking",
@@ -72,7 +73,6 @@ const SWITCHES: &[&str] = &[
     "--disable-infobars",
     "--disable-sync",
     "--enable-unsafe-swiftshader",
-    "--no-sandbox",
 ];
 const DISABLED_FEATURES: &[&str] = &[
     "AvoidUnnecessaryBeforeUnloadCheckSync",
@@ -96,6 +96,16 @@ const DISABLED_FEATURES: &[&str] = &[
 /// The first line of an error, as answers show it.
 pub fn error_text(error: &str) -> String {
     error.lines().next().unwrap_or("").to_string()
+}
+
+fn running_as_root() -> bool {
+    // SAFETY: geteuid has no arguments and cannot fail.
+    cfg!(unix) && unsafe { libc::geteuid() } == 0
+}
+
+/// Whether Chrome's start failed because its sandbox could not be set up.
+fn sandbox_failure(error: &str) -> bool {
+    error.to_lowercase().contains("sandbox")
 }
 
 /// Linux needs an X or Wayland display for a window; macOS and Windows always have one.
@@ -178,6 +188,8 @@ pub struct State {
     downloads: HashMap<String, (String, String, Option<String>)>,
     /// New tabs are announced, except those prowl opens itself.
     quiet_tabs: bool,
+    /// Tabs closed because their guard could not be turned on.
+    unguarded: Vec<String>,
 }
 
 impl State {
@@ -237,11 +249,15 @@ pub struct Shared {
     pub sites: RwLock<Sites>,
     state: Mutex<State>,
     changed: Notify,
+    /// Tests: make the interception setup of new targets fail.
+    #[cfg(test)]
+    break_guard: std::sync::atomic::AtomicBool,
 }
 
 impl Shared {
     pub fn state(&self) -> std::sync::MutexGuard<'_, State> {
-        self.state.lock().unwrap()
+        // A panic while the state was held must not make every later call panic too.
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
@@ -257,6 +273,8 @@ pub struct Options {
     pub profile_dir: Option<PathBuf>,
     /// Where downloads are saved; None refuses them.
     pub downloads_dir: Option<PathBuf>,
+    /// The only folder uploads may come from; None means the working directory.
+    pub upload_dir: Option<PathBuf>,
     /// Start with the window shown.
     pub headed: bool,
     /// Extra Chrome switches (tests map test hosts to 127.0.0.1).
@@ -270,8 +288,8 @@ struct Live {
     cdp: Cdp,
     process: Process,
     events: JoinHandle<()>,
-    /// The profile lock this process holds, removed on close.
-    lock: Option<PathBuf>,
+    /// The profile lock this process holds, released on close.
+    lock: Option<process::ProfileLock>,
     /// Folders removed on close: an in-memory profile, the downloads being received.
     temporary: Vec<PathBuf>,
 }
@@ -280,9 +298,6 @@ impl Drop for Live {
     fn drop(&mut self) {
         self.events.abort();
         self.process.kill();
-        if let Some(lock) = &self.lock {
-            let _ = std::fs::remove_file(lock);
-        }
         for dir in &self.temporary {
             let _ = std::fs::remove_dir_all(dir);
         }
@@ -295,6 +310,10 @@ pub struct Browser {
     headed: bool,
     live: Option<Live>,
     carry: Option<Carry>,
+    /// Chrome runs without its sandbox: as root it cannot start with it, and where the
+    /// system forbids it (containers, locked-down user namespaces) a start that failed
+    /// on it is repeated without.
+    sandbox_off: bool,
     /// Said in every answer header, e.g. when the profile was in use.
     pub notice: Option<String>,
 }
@@ -320,11 +339,14 @@ impl Browser {
                 sites: RwLock::new(sites),
                 state: Mutex::new(State::default()),
                 changed: Notify::new(),
+                #[cfg(test)]
+                break_guard: std::sync::atomic::AtomicBool::new(false),
             }),
             headed: options.headed,
             options,
             live: None,
             carry: None,
+            sandbox_off: running_as_root(),
             notice: None,
         }
     }
@@ -340,6 +362,17 @@ impl Browser {
     #[cfg(test)]
     pub fn headed(&self) -> bool {
         self.headed
+    }
+
+    /// Tests: from now on the guard of every new tab and frame fails to start.
+    #[cfg(test)]
+    pub fn break_guard(&self) {
+        self.shared.break_guard.store(true, Ordering::Relaxed);
+    }
+
+    /// The folder uploads may come from, when it was set.
+    pub fn upload_dir(&self) -> Option<&Path> {
+        self.options.upload_dir.as_deref()
     }
 
     pub fn seq(&self) -> u64 {
@@ -491,7 +524,7 @@ impl Browser {
             Some(target) => target,
             None => self.new_tab().await?,
         };
-        self.guarded(&target).await;
+        self.guarded(&target).await?;
         Ok(target)
     }
 
@@ -527,13 +560,24 @@ impl Browser {
         Ok(target)
     }
 
-    /// Waits until the tab's guard is on (or it closed).
-    async fn guarded(&self, target: &str) {
-        self.wait(Duration::from_secs(10), |state| match state.tab(target) {
-            Some(tab) if !tab.guarded => None,
-            _ => Some(()),
-        })
-        .await;
+    /// Waits until the tab's guard is on (or it closed). A tab whose guard did not come on
+    /// is never used: that would be a tab the consent rule does not cover.
+    async fn guarded(&self, target: &str) -> Result<(), String> {
+        let found = self
+            .wait(Duration::from_secs(10), |state| {
+                if state.unguarded.iter().any(|t| t == target) {
+                    return Some(false);
+                }
+                match state.tab(target) {
+                    Some(tab) if !tab.guarded => None,
+                    _ => Some(true),
+                }
+            })
+            .await;
+        match found {
+            Some(true) => Ok(()),
+            _ => Err("the tab could not be set up to check the sites it opens, so prowl did not use it; try again".into()),
+        }
     }
 
     /// Waits until `check` finds something, the browser closed, or `timeout` passed.
@@ -754,7 +798,7 @@ impl Browser {
                 Some(first) if i == 0 => first,
                 _ => self.new_tab().await?,
             };
-            self.guarded(&target).await;
+            self.guarded(&target).await?;
             let restore = self.restore_storage(&target, url, &storage).await;
             let _ = self.goto(&target, url).await;
             if let Some(identifier) = restore {
@@ -838,7 +882,19 @@ impl Browser {
         }
         let downloaded = fetch::installed().is_none();
         let program = fetch::chrome().await?;
-        self.launch(&program).await?;
+        let mut started = self.launch(&program).await;
+        if let Err(error) = &started
+            && !self.sandbox_off
+            && sandbox_failure(error)
+        {
+            self.sandbox_off = true;
+            self.notice = Some(
+                "Chrome's sandbox cannot start on this system, so the browser runs without it."
+                    .into(),
+            );
+            started = self.launch(&program).await;
+        }
+        started?;
         if downloaded {
             self.shared.state().event(
                 "Chrome for Testing was downloaded for prowl (first use on this machine)".into(),
@@ -860,13 +916,9 @@ impl Browser {
             self.notice = Some(SHARED_PROFILE.into());
             return self.start_in_memory(program).await;
         };
-        match self
-            .start(program, &profile, Some(lock.clone()), Vec::new())
-            .await
-        {
+        match self.start(program, &profile, Some(lock), Vec::new()).await {
             Ok(()) => Ok(()),
             Err(error) => {
-                let _ = std::fs::remove_file(&lock);
                 let held = [
                     "ProcessSingleton",
                     "SingletonLock",
@@ -892,7 +944,7 @@ impl Browser {
         &mut self,
         program: &Path,
         profile: &Path,
-        lock: Option<PathBuf>,
+        lock: Option<process::ProfileLock>,
         mut temporary: Vec<PathBuf>,
     ) -> Result<(), String> {
         let incoming = temporary_dir("downloads")?;
@@ -943,6 +995,7 @@ impl Browser {
             state.current = None;
             state.busy = 0;
             state.downloads.clear();
+            state.unguarded.clear();
         }
         let setup = [
             cdp.send(
@@ -994,6 +1047,9 @@ impl Browser {
             }
         }
         args.push(format!("--disable-features={}", disabled.join(",")));
+        if self.sandbox_off {
+            args.push("--no-sandbox".into());
+        }
         if self.headed {
             let set = |name: &str| std::env::var_os(name).is_some_and(|v| !v.is_empty());
             // Chrome needs to be told to use Wayland when there is no X server.
@@ -1166,7 +1222,12 @@ async fn run_events(
         incoming,
     };
     while let Some(event) = events.recv().await {
-        handler.handle(event);
+        // One odd event must not end the watching: the tabs would stop being tracked and guarded.
+        let handled =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| handler.handle(event)));
+        if handled.is_err() {
+            eprintln!("prowl: an event of the browser could not be handled");
+        }
         shared.changed.notify_waiters();
     }
     shared.changed.notify_waiters();
@@ -1215,6 +1276,7 @@ impl Handler {
                 state.frames.remove(gone);
             }
             "Fetch.requestPaused" => self.paused(session, p),
+            "Inspector.targetCrashed" => self.crashed(session),
             "Page.frameNavigated" => self.navigated(session, p),
             "Page.navigatedWithinDocument" => {
                 let mut state = self.shared.state();
@@ -1281,6 +1343,22 @@ impl Handler {
         }
     }
 
+    /// A tab's page process died: close the tab instead of leaving calls to wait for it.
+    fn crashed(&self, session: Option<&str>) {
+        let mut state = self.shared.state();
+        let Some(i) = session.and_then(|s| state.tabs.iter().position(|t| t.session == s)) else {
+            return;
+        };
+        let target = state.tabs[i].target.clone();
+        let url = state.tabs[i].url.clone();
+        state.event(format!(
+            "the page {url} crashed and its tab was closed; open it again with goto"
+        ));
+        state.remove_tab(&target);
+        drop(state);
+        self.fire(None, "Target.closeTarget", json!({ "targetId": target }));
+    }
+
     fn problem(&self, session: Option<&str>, message: &str) {
         let mut state = self.shared.state();
         if let Some(i) = session.and_then(|s| state.tab_of_session(s)) {
@@ -1332,19 +1410,8 @@ impl Handler {
                 drop(state);
                 self.guard_page(session, target);
             }
-            "iframe" => {
-                let mut state = self.shared.state();
-                let owner = parent
-                    .and_then(|s| state.tab_of_session(s))
-                    .map(|i| state.tabs[i].target.clone());
-                if let Some(owner) = owner {
-                    state.frames.insert(session.clone(), owner);
-                }
-                drop(state);
-                self.guard_frame(session);
-            }
-            // Workers and the like load no pages: let them run, and leave them.
-            _ => {
+            // Workers load no pages: let them run, and leave them.
+            "worker" | "shared_worker" | "service_worker" | "worklet" => {
                 let resumed =
                     self.cdp
                         .send(Some(&session), "Runtime.runIfWaitingForDebugger", json!({}));
@@ -1361,35 +1428,62 @@ impl Handler {
                         .await;
                 });
             }
+            // Iframes, and any other kind of target that can show a page: guarded like a frame.
+            _ => {
+                let mut state = self.shared.state();
+                let owner = parent
+                    .and_then(|s| state.tab_of_session(s))
+                    .map(|i| state.tabs[i].target.clone());
+                if let Some(owner) = owner {
+                    state.frames.insert(session.clone(), owner);
+                }
+                drop(state);
+                self.guard_frame(session, target);
+            }
         }
     }
 
+    /// What a new target's guard asks `Fetch.enable` for. It must succeed before the target
+    /// is resumed: a target that runs without it is not covered by the consent rule.
+    fn interception(&self) -> Value {
+        #[cfg(test)]
+        if self.shared.break_guard.load(Ordering::Relaxed) {
+            return json!({ "patterns": "not a list" });
+        }
+        json!({ "patterns": [{ "urlPattern": "*", "resourceType": "Document", "requestStage": "Request" }] })
+    }
+
     fn guard_page(&self, session: String, target: String) {
-        let s = Some(session.as_str());
-        let c = &self.cdp;
-        let (width, height) = VIEWPORT;
-        let watch = format!("({INPAGE}).watch({})", json!(REF_ATTR));
-        // The interception first: commands on a session run in order, the page last.
-        let calls = [
-            c.send(s, "Fetch.enable", fetch_documents()),
-            c.send(s, "Page.enable", json!({})),
-            c.send(s, "Page.setLifecycleEventsEnabled", json!({ "enabled": true })),
-            c.send(s, "Runtime.enable", json!({})),
-            c.send(s, "Network.enable", json!({})),
-            c.send(s, "Log.enable", json!({})),
-            c.send(s, "Page.addScriptToEvaluateOnNewDocument", json!({ "source": watch })),
-            c.send(
-                s,
-                "Emulation.setDeviceMetricsOverride",
-                json!({ "width": width, "height": height, "deviceScaleFactor": 1, "mobile": false }),
-            ),
-            c.send(s, "Network.setBypassServiceWorker", json!({ "bypass": true })),
-            c.send(s, "Target.setAutoAttach", auto_attach()),
-            c.send(s, "Runtime.evaluate", json!({ "expression": watch })),
-            c.send(s, "Runtime.runIfWaitingForDebugger", json!({})),
-        ];
+        let c = self.cdp.clone();
+        let interception = c.send(Some(&session), "Fetch.enable", self.interception());
         let shared = self.shared.clone();
         tokio::spawn(async move {
+            let s = Some(session.as_str());
+            let (width, height) = VIEWPORT;
+            let watch = format!("({INPAGE}).watch({})", json!(REF_ATTR));
+            let enabled = interception.await;
+            if let Err(why) = enabled {
+                refuse_unguarded(&c, &shared, &target, "tab", &why);
+                return;
+            }
+            let calls = [
+                c.send(s, "Page.enable", json!({})),
+                c.send(s, "Inspector.enable", json!({})),
+                c.send(s, "Page.setLifecycleEventsEnabled", json!({ "enabled": true })),
+                c.send(s, "Runtime.enable", json!({})),
+                c.send(s, "Network.enable", json!({})),
+                c.send(s, "Log.enable", json!({})),
+                c.send(s, "Page.addScriptToEvaluateOnNewDocument", json!({ "source": watch })),
+                c.send(
+                    s,
+                    "Emulation.setDeviceMetricsOverride",
+                    json!({ "width": width, "height": height, "deviceScaleFactor": 1, "mobile": false }),
+                ),
+                c.send(s, "Network.setBypassServiceWorker", json!({ "bypass": true })),
+                c.send(s, "Target.setAutoAttach", auto_attach()),
+                c.send(s, "Runtime.evaluate", json!({ "expression": watch })),
+                c.send(s, "Runtime.runIfWaitingForDebugger", json!({})),
+            ];
             for call in calls {
                 let _ = call.await;
             }
@@ -1403,18 +1497,32 @@ impl Handler {
         });
     }
 
-    fn guard_frame(&self, session: String) {
-        let s = Some(session.as_str());
-        let c = &self.cdp;
-        let calls = [
-            c.send(s, "Fetch.enable", fetch_documents()),
-            c.send(s, "Runtime.enable", json!({})),
-            c.send(s, "Network.enable", json!({})),
-            c.send(s, "Log.enable", json!({})),
-            c.send(s, "Target.setAutoAttach", auto_attach()),
-            c.send(s, "Runtime.runIfWaitingForDebugger", json!({})),
-        ];
+    fn guard_frame(&self, session: String, target: String) {
+        let c = self.cdp.clone();
+        let interception = c.send(Some(&session), "Fetch.enable", self.interception());
+        let shared = self.shared.clone();
         tokio::spawn(async move {
+            let s = Some(session.as_str());
+            if let Err(why) = interception.await {
+                // The frame stays paused; its tab goes, so nothing of it loads unchecked.
+                let owner = shared.state().frames.get(&session).cloned();
+                match owner {
+                    Some(owner) => refuse_unguarded(&c, &shared, &owner, "frame", &why),
+                    None => {
+                        let _ = c
+                            .send(None, "Target.closeTarget", json!({ "targetId": target }))
+                            .await;
+                    }
+                }
+                return;
+            }
+            let calls = [
+                c.send(s, "Runtime.enable", json!({})),
+                c.send(s, "Network.enable", json!({})),
+                c.send(s, "Log.enable", json!({})),
+                c.send(s, "Target.setAutoAttach", auto_attach()),
+                c.send(s, "Runtime.runIfWaitingForDebugger", json!({})),
+            ];
             for call in calls {
                 let _ = call.await;
             }
@@ -1722,8 +1830,27 @@ impl Handler {
     }
 }
 
-fn fetch_documents() -> Value {
-    json!({ "patterns": [{ "urlPattern": "*", "resourceType": "Document", "requestStage": "Request" }] })
+/// A new target whose interception could not be turned on is not resumed: its tab is closed
+/// and never used. A target that was already gone needs nothing.
+fn refuse_unguarded(c: &Cdp, shared: &Arc<Shared>, tab: &str, what: &str, why: &str) {
+    let gone = why.contains("not found") || why.contains("closed") || why.contains("No target");
+    if !gone {
+        let close = c.send(None, "Target.closeTarget", json!({ "targetId": tab }));
+        tokio::spawn(async move {
+            let _ = close.await;
+        });
+    }
+    let mut state = shared.state();
+    if !gone {
+        state.unguarded.push(tab.to_string());
+        state.event(format!(
+            "a {what} could not be guarded ({}), so it was closed instead of loading unchecked",
+            error_text(why)
+        ));
+    }
+    state.busy = state.busy.saturating_sub(usize::from(what == "tab"));
+    drop(state);
+    shared.changed.notify_waiters();
 }
 
 fn auto_attach() -> Value {
@@ -1792,5 +1919,30 @@ mod tests {
             page_error(&json!({ "exception": { "type": "string", "value": "boom" } })),
             "boom"
         );
+    }
+
+    #[test]
+    fn runs_chrome_in_its_sandbox_unless_that_cannot_start() {
+        let options = || Options {
+            profile_dir: None,
+            downloads_dir: None,
+            upload_dir: None,
+            headed: false,
+            args: Vec::new(),
+            screen: None,
+        };
+        let mut browser = Browser::new(Sites::new(&[]), options());
+        browser.sandbox_off = false;
+        let args = browser.args(Path::new("/p"));
+        assert!(!args.iter().any(|a| a == "--no-sandbox"));
+        browser.sandbox_off = true;
+        assert!(
+            browser
+                .args(Path::new("/p"))
+                .iter()
+                .any(|a| a == "--no-sandbox")
+        );
+        assert!(sandbox_failure("No usable sandbox! Update your kernel"));
+        assert!(!sandbox_failure("the browser did not start: disk full"));
     }
 }
