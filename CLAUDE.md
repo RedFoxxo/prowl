@@ -80,8 +80,8 @@ This is the reason prowl exists. Every change must keep it:
 ## Stack
 
 Rust (edition 2024, stable, 1.89 or newer): `tokio` (current-thread runtime),
-`serde`/`serde_json` (`preserve_order`), `reqwest` with rustls and ring (the
-browser download), `ring` (SHA-256), `zip`, `url`, `libc` (Unix) and
+`serde`/`serde_json` (`preserve_order`), `reqwest` with rustls and aws-lc-rs (the
+browser download; post-quantum key exchange), `aws-lc-rs` (SHA-256), `zip`, `url`, `libc` (Unix) and
 `windows-sys` (Windows) for the pipe and the lock. No MCP SDK and no CDP
 crate: `src/mcp.rs` wires the tools into the shared `mcp-den` crate (the MCP
 protocol layer) and `src/cdp.rs` is a thin CDP client. Add a crate only for a concrete need these cannot meet.

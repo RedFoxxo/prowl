@@ -172,7 +172,7 @@ async fn download(url: &str, sha256: &str, file: &Path) -> Result<(), String> {
     }
     let wrote = |e: std::io::Error| format!("could not write {}: {e}", file.display());
     let mut out = std::io::BufWriter::new(std::fs::File::create(file).map_err(wrote)?);
-    let mut digest = ring::digest::Context::new(&ring::digest::SHA256);
+    let mut digest = aws_lc_rs::digest::Context::new(&aws_lc_rs::digest::SHA256);
     loop {
         match tokio::time::timeout(IDLE, response.chunk()).await {
             Err(_) => return Err(failed(format!("no data for {} s", IDLE.as_secs()))),

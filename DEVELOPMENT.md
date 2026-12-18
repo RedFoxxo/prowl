@@ -14,6 +14,11 @@ cargo test                # starts real headless Chrome for Testing
 cargo build --release     # target/release/prowl
 ```
 
+TLS and SHA-256 come from aws-lc-rs, which compiles C: install a C compiler (and
+cmake on some systems). Static musl builds set `CC_<target>=musl-gcc`
+(`musl-tools`); clang with glibc headers fails to link. The Dockerfile adds
+`build-base cmake perl` for Alpine.
+
 Run them before every commit. The tests use the pinned Chrome for Testing in
 `PROWL_HOME` (default `~/.prowl`) and download it there first when it is
 missing (209 MB, once); `prowl install` does the same ahead of time. CI

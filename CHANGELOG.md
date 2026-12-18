@@ -6,6 +6,10 @@ server handshake.
 
 ## Unreleased
 
+- TLS prefers post-quantum key exchange (X25519MLKEM768) with aws-lc-rs instead of
+  ring (also used for the browser download's SHA-256). The Linux release binary
+  grows from 4,044,376 to 6,196,112 bytes (glibc build, `cargo build --release`).
+  Building from source needs a C compiler; static musl builds need `musl-gcc`.
 - MCP layer moved to the shared `mcp-den` crate; no change for clients.
 - **`grant_site` asks you through the client.** A client that declared
   elicitation (2025-11-25 and earlier) gets an `elicitation/create` form from
