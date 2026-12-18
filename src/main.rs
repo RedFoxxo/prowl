@@ -4,6 +4,7 @@
 mod browser;
 mod cdp;
 mod config;
+mod consent;
 mod fetch;
 mod format;
 mod js;

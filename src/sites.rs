@@ -68,7 +68,7 @@ pub fn normalize_site(input: &str) -> Option<String> {
 }
 
 /// A site that grants and PROWL_ALLOW accept: the site normalized, or why not.
-fn accepted_site(input: &str) -> Result<String, String> {
+pub fn accepted_site(input: &str) -> Result<String, String> {
     let Some(site) = normalize_site(input) else {
         return Err(format!(
             "\"{input}\" is not a site (use a host such as example.com or a URL)"

@@ -195,6 +195,10 @@
           "type": "string",
           "minLength": 1,
           "description": "Host or URL, e.g. github.com"
+        },
+        "reason": {
+          "type": "string",
+          "description": "Why, shown to the user when the client asks"
         }
       },
       "required": [

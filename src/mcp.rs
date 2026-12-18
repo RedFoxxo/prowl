@@ -15,7 +15,8 @@ use tokio::sync::{Mutex, mpsc, oneshot};
 use tokio::task::AbortHandle;
 
 use crate::browser::Browser;
-use crate::tools;
+use crate::consent::{self, Consent, Elicitor};
+use crate::tools::{self, Answer};
 
 const LATEST_PROTOCOL_VERSION: &str = "2025-11-25";
 const SUPPORTED_PROTOCOL_VERSIONS: [&str; 5] = [
@@ -69,6 +70,13 @@ fn stateless(mut result: Value) -> Value {
     result
 }
 
+/// A result asking the client for input; it retries the call with `inputResponses`.
+fn input_required(requests: Value) -> Value {
+    let mut result = json!({ "resultType": "input_required", "inputRequests": requests });
+    result["_meta"] = json!({ SERVER_INFO_KEY: server_info() });
+    result
+}
+
 /// A result that may be cached: a stateless client keeps it for [`LIST_TTL_MS`].
 fn cacheable(mut result: Value) -> Value {
     result["ttlMs"] = json!(LIST_TTL_MS);
@@ -115,6 +123,9 @@ async fn serve_on(
         }
     });
 
+    let elicitor = Elicitor::new(out.clone());
+    // Set by `initialize`: may a call ask the user through this client?
+    let mut legacy_client_asks = false;
     let mut calls = Vec::new();
     // Calls still running, by request id, so a cancellation can stop one.
     let running: Arc<std::sync::Mutex<HashMap<String, AbortHandle>>> = Arc::default();
@@ -135,7 +146,14 @@ async fn serve_on(
             }
             continue;
         }
-        // Notifications (no id) and the client's answers (no method) need nothing back.
+        // The client's answers to what prowl asked go to the call waiting for them.
+        if message.get("method").is_none()
+            && let Some(id) = message.get("id")
+        {
+            elicitor.answer(id, &message);
+            continue;
+        }
+        // Notifications (no id) need nothing back.
         let (Some(method), Some(id)) = (
             message.get("method").and_then(Value::as_str),
             message.get("id").cloned(),
@@ -172,6 +190,9 @@ async fn serve_on(
                     .get("protocolVersion")
                     .and_then(Value::as_str)
                     .unwrap_or("");
+                legacy_client_asks = params
+                    .get("capabilities")
+                    .is_some_and(consent::supports_forms);
                 let version = if SUPPORTED_PROTOCOL_VERSIONS.contains(&asked) {
                     asked
                 } else {
@@ -210,11 +231,24 @@ async fn serve_on(
                     continue;
                 };
                 let args = params.get("arguments").cloned().unwrap_or(Value::Null);
+                let consent = if modern {
+                    let capabilities =
+                        params.pointer("/_meta/io.modelcontextprotocol~1clientCapabilities");
+                    if capabilities.is_some_and(consent::supports_forms) {
+                        Consent::Retry(params.get("inputResponses").cloned())
+                    } else {
+                        Consent::Unasked
+                    }
+                } else if legacy_client_asks {
+                    Consent::Ask(elicitor.clone())
+                } else {
+                    Consent::Unasked
+                };
                 let (browser, out) = (browser.clone(), out.clone());
                 let run = tokio::spawn(async move {
                     // One call at a time: they share one browser and its current tab.
                     let mut browser = browser.lock().await;
-                    tools::call(&mut browser, &name, &args).await
+                    tools::call_asking(&mut browser, &name, &args, &consent).await
                 });
                 let key = id.to_string();
                 if let Ok(mut running) = running.lock() {
@@ -232,7 +266,14 @@ async fn serve_on(
                     let result = match finished {
                         Ok(result) => result,
                         Err(e) if e.is_cancelled() => return,
-                        Err(_) => tools::failure("prowl: internal error"),
+                        Err(_) => Answer::Done(tools::failure("prowl: internal error")),
+                    };
+                    let result = match result {
+                        Answer::InputRequired(requests) => {
+                            let _ = out.send(reply(id, input_required(requests)));
+                            return;
+                        }
+                        Answer::Done(result) => result,
                     };
                     let result = if modern {
                         stateless(result.to_json())
@@ -248,7 +289,9 @@ async fn serve_on(
         }
     }
     // The client is gone: answers already queued go out; the caller closes the browser.
-    // Calls already asked for are answered: they are quick, or end at their own timeouts.
+    // Calls already asked for are answered: they are quick, or end at their own timeouts; one
+    // waiting for the user stops waiting, since nobody is left to answer.
+    elicitor.close();
     for call in calls {
         let _ = call.await;
     }
@@ -422,5 +465,286 @@ mod tests {
         assert!(answers[0]["result"]["tools"].is_array());
         assert!(answers[0]["result"].get("resultType").is_none());
         assert_eq!(answers[1]["result"], json!({}));
+    }
+
+    /// A client that can be driven line by line: what prowl wrote, and what it is sent.
+    struct Client {
+        sent: tokio::io::DuplexStream,
+        read: tokio::io::Lines<BufReader<tokio::io::DuplexStream>>,
+        shared: Arc<crate::browser::Shared>,
+        server: tokio::task::JoinHandle<()>,
+    }
+
+    impl Client {
+        fn start() -> Client {
+            let (sent, input) = tokio::io::duplex(1 << 20);
+            let (output, written) = tokio::io::duplex(1 << 20);
+            let options = Options {
+                profile_dir: None,
+                downloads_dir: None,
+                upload_dir: None,
+                headed: false,
+                args: Vec::new(),
+                screen: None,
+            };
+            let browser = Arc::new(Mutex::new(Browser::new(Sites::new(&[]), options)));
+            let shared = browser.try_lock().unwrap().shared.clone();
+            let server = tokio::spawn(serve_on(input, output, browser));
+            Client {
+                sent,
+                read: BufReader::new(written).lines(),
+                shared,
+                server,
+            }
+        }
+
+        async fn send(&mut self, message: Value) {
+            self.sent
+                .write_all(format!("{message}\n").as_bytes())
+                .await
+                .unwrap();
+        }
+
+        async fn receive(&mut self) -> Value {
+            let line =
+                tokio::time::timeout(std::time::Duration::from_secs(5), self.read.next_line())
+                    .await
+                    .expect("prowl said nothing")
+                    .unwrap()
+                    .expect("prowl closed");
+            serde_json::from_str(&line).unwrap()
+        }
+
+        async fn allowed(&self, url: &str) -> bool {
+            self.shared.sites.read().unwrap().allows(url)
+        }
+    }
+
+    fn grant_call(id: u64, site: &str) -> Value {
+        json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{
+            "name":"grant_site","arguments":{"site":site,"reason":"to read the docs"}}})
+    }
+
+    fn initialize(capabilities: Value) -> Value {
+        json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{
+            "protocolVersion":"2025-11-25","capabilities":capabilities,
+            "clientInfo":{"name":"t","version":"0"}}})
+    }
+
+    /// Initializes, calls grant_site, answers the question prowl sends with `response`.
+    async fn legacy_grant(response: Option<Value>) -> (Value, bool) {
+        let mut client = Client::start();
+        client.send(initialize(json!({ "elicitation": {} }))).await;
+        client.receive().await;
+        client.send(grant_call(2, "docs.test")).await;
+        let asked = client.receive().await;
+        assert_eq!(asked["method"], "elicitation/create");
+        assert_eq!(asked["params"]["mode"], "form");
+        let message = asked["params"]["message"].as_str().unwrap();
+        assert!(
+            message.contains("docs.test") && message.contains("to read the docs"),
+            "{message}"
+        );
+        // Nothing is allowed while the user has not answered.
+        assert!(!client.allowed("https://docs.test/").await);
+        match response {
+            Some(result) => {
+                client
+                    .send(json!({"jsonrpc":"2.0","id":asked["id"],"result":result}))
+                    .await;
+            }
+            None => {
+                client
+                    .send(json!({"jsonrpc":"2.0","id":asked["id"],"error":{"code":-32601,"message":"no"}}))
+                    .await;
+            }
+        }
+        let answer = client.receive().await;
+        assert_eq!(answer["id"], 2);
+        let allowed = client.allowed("https://docs.test/").await;
+        (answer["result"].clone(), allowed)
+    }
+
+    #[tokio::test]
+    async fn a_legacy_client_that_accepts_allows_the_site() {
+        let (answer, allowed) = legacy_grant(Some(
+            json!({"action":"accept","content":{"choice":"allow"}}),
+        ))
+        .await;
+        assert!(answer.get("isError").is_none(), "{answer}");
+        assert!(
+            answer["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("Allowed docs.test")
+        );
+        assert!(allowed);
+    }
+
+    #[tokio::test]
+    async fn a_legacy_client_that_declines_cancels_or_chooses_deny_allows_nothing() {
+        for (response, said) in [
+            (json!({"action":"decline"}), "did not allow docs.test"),
+            (
+                json!({"action":"cancel"}),
+                "dismissed the question about docs.test",
+            ),
+            (
+                json!({"action":"accept","content":{"choice":"deny"}}),
+                "did not allow docs.test",
+            ),
+            (json!({"action":"accept"}), "did not allow docs.test"),
+        ] {
+            let (answer, allowed) = legacy_grant(Some(response)).await;
+            assert_eq!(answer["isError"], true, "{answer}");
+            assert!(
+                answer["content"][0]["text"]
+                    .as_str()
+                    .unwrap()
+                    .contains(said),
+                "{answer}"
+            );
+            assert!(!allowed);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_legacy_client_that_errors_on_the_question_allows_nothing() {
+        let (answer, allowed) = legacy_grant(None).await;
+        assert_eq!(answer["isError"], true);
+        assert!(
+            answer["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("could not be asked")
+        );
+        assert!(!allowed);
+    }
+
+    #[tokio::test]
+    async fn a_legacy_client_that_closes_while_asked_ends_the_call() {
+        let mut client = Client::start();
+        client
+            .send(initialize(json!({ "elicitation": { "form": {} } })))
+            .await;
+        client.receive().await;
+        client.send(grant_call(2, "docs.test")).await;
+        assert_eq!(client.receive().await["method"], "elicitation/create");
+        client.sent.shutdown().await.unwrap();
+        let answer = client.receive().await;
+        assert_eq!(answer["result"]["isError"], true);
+        client.server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_legacy_client_without_elicitation_is_not_asked() {
+        for capabilities in [json!({}), json!({ "elicitation": { "url": {} } })] {
+            let mut client = Client::start();
+            client.send(initialize(capabilities)).await;
+            client.receive().await;
+            client.send(grant_call(2, "docs.test")).await;
+            let answer = client.receive().await;
+            assert_eq!(answer["id"], 2, "{answer}");
+            assert!(answer["result"].get("isError").is_none(), "{answer}");
+            assert!(client.allowed("https://docs.test/").await);
+        }
+    }
+
+    fn modern_call(id: u64, site: &str, capabilities: Value, responses: Option<Value>) -> Value {
+        let mut params = meta("2026-07-28");
+        params["_meta"]["io.modelcontextprotocol/clientCapabilities"] = capabilities;
+        params["name"] = json!("grant_site");
+        params["arguments"] = json!({ "site": site, "reason": "to read the docs" });
+        if let Some(responses) = responses {
+            params["inputResponses"] = responses;
+        }
+        json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":params})
+    }
+
+    #[tokio::test]
+    async fn a_stateless_client_is_asked_with_input_required_and_its_retry_decides() {
+        let mut client = Client::start();
+        client
+            .send(modern_call(
+                1,
+                "docs.test",
+                json!({ "elicitation": {} }),
+                None,
+            ))
+            .await;
+        let first = client.receive().await["result"].clone();
+        assert_eq!(first["resultType"], "input_required", "{first}");
+        let requests = first["inputRequests"].as_object().unwrap();
+        assert_eq!(requests.len(), 1);
+        let (key, asked) = requests.iter().next().unwrap();
+        assert_eq!(asked["method"], "elicitation/create");
+        assert!(
+            asked["params"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("docs.test")
+        );
+        assert!(!client.allowed("https://docs.test/").await);
+
+        // Declined, then cancelled, then accepted: only the last allows.
+        for (response, allowed) in [
+            (json!({"action":"decline"}), false),
+            (json!({"action":"cancel"}), false),
+            (
+                json!({"action":"accept","content":{"choice":"allow"}}),
+                true,
+            ),
+        ] {
+            let responses = json!({ key.as_str(): response });
+            client
+                .send(modern_call(
+                    2,
+                    "docs.test",
+                    json!({ "elicitation": { "form": {} } }),
+                    Some(responses),
+                ))
+                .await;
+            let answer = client.receive().await["result"].clone();
+            assert_eq!(answer["resultType"], "complete", "{answer}");
+            assert_eq!(answer.get("isError").is_none(), allowed, "{answer}");
+            assert_eq!(client.allowed("https://docs.test/").await, allowed);
+        }
+    }
+
+    #[tokio::test]
+    async fn an_answer_about_one_site_does_not_allow_another() {
+        let mut client = Client::start();
+        let capabilities = json!({ "elicitation": {} });
+        client
+            .send(modern_call(1, "docs.test", capabilities.clone(), None))
+            .await;
+        let first = client.receive().await["result"].clone();
+        let key = first["inputRequests"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .next()
+            .unwrap()
+            .clone();
+        let responses = json!({ key: {"action":"accept","content":{"choice":"allow"}} });
+        client
+            .send(modern_call(2, "evil.test", capabilities, Some(responses)))
+            .await;
+        let answer = client.receive().await["result"].clone();
+        assert_eq!(answer["resultType"], "input_required", "{answer}");
+        assert!(!client.allowed("https://evil.test/").await);
+        assert!(!client.allowed("https://docs.test/").await);
+    }
+
+    #[tokio::test]
+    async fn a_stateless_client_without_elicitation_is_not_asked() {
+        let mut client = Client::start();
+        client
+            .send(modern_call(1, "docs.test", json!({}), None))
+            .await;
+        let answer = client.receive().await["result"].clone();
+        assert_eq!(answer["resultType"], "complete", "{answer}");
+        assert!(answer.get("isError").is_none(), "{answer}");
+        assert!(client.allowed("https://docs.test/").await);
     }
 }

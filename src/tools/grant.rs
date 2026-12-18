@@ -1,16 +1,70 @@
 //! grant_site and exec_script: the two tools clients ask about or deny.
 
-use serde_json::Value;
+use serde_json::{Value, json};
 
-use super::{ToolResult, UNTRUSTED, current_page, failure, text};
+use super::{Answer, ToolResult, UNTRUSTED, current_page, failure, text};
 use crate::browser::Browser;
+use crate::consent::{self, Consent, Verdict};
 use crate::js;
+use crate::sites::accepted_site;
 
-pub fn grant_site(browser: &Browser, site: &str) -> ToolResult {
+/// Opens `site` for this session, after the user said yes through the client when it can ask.
+pub async fn grant_site(
+    browser: &Browser,
+    site: &str,
+    reason: Option<&str>,
+    consent: &Consent,
+) -> Answer {
+    let host = {
+        let sites = browser.shared.sites.read().unwrap();
+        match accepted_site(site) {
+            // A site that is already open needs no question.
+            Ok(host) if sites.allows(&format!("https://{host}/")) => None,
+            Ok(host) => Some(host),
+            Err(reason) => return Answer::Done(failure(reason)),
+        }
+    };
+    if let Some(host) = host {
+        let verdict = match consent {
+            Consent::Unasked => Verdict::Allow,
+            Consent::Ask(client) => match client.ask(consent::request(&host, reason)).await {
+                Some(result) => consent::verdict(&result),
+                None => {
+                    return Answer::Done(failure(format!(
+                        "The user could not be asked about {host}, so nothing was allowed."
+                    )));
+                }
+            },
+            Consent::Retry(responses) => {
+                // The key names the host, so an answer about one site never allows another.
+                let key = format!("grant:{host}");
+                match responses.as_ref().and_then(|r| r.get(&key)) {
+                    Some(result) => consent::verdict(result),
+                    None => {
+                        let asked = json!({ "method": "elicitation/create", "params": consent::request(&host, reason) });
+                        return Answer::InputRequired(json!({ key: asked }));
+                    }
+                }
+            }
+        };
+        match verdict {
+            Verdict::Allow => {}
+            Verdict::Deny => {
+                return Answer::Done(failure(format!(
+                    "The user did not allow {host}. Do not ask again unless they bring it up."
+                )));
+            }
+            Verdict::Dismissed => {
+                return Answer::Done(failure(format!(
+                    "The user dismissed the question about {host}; nothing was allowed."
+                )));
+            }
+        }
+    }
     let mut sites = browser.shared.sites.write().unwrap();
     let granted = match sites.grant(site) {
         Ok(granted) => granted,
-        Err(reason) => return failure(reason),
+        Err(reason) => return Answer::Done(failure(reason)),
     };
     let mut list = vec!["local hosts".to_string()];
     list.extend(sites.always().iter().cloned());
@@ -20,10 +74,10 @@ pub fn grant_site(browser: &Browser, site: &str) -> ToolResult {
             .iter()
             .map(|s| format!("{s} (this session)")),
     );
-    text(format!(
+    Answer::Done(text(format!(
         "Allowed {granted} and its subdomains until this session ends.\nAllowed now: {}",
         list.join(", ")
-    ))
+    )))
 }
 
 pub async fn exec_script(browser: &mut Browser, code: &str) -> Result<ToolResult, String> {
