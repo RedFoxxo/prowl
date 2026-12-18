@@ -1111,6 +1111,9 @@ impl Browser {
                 "Target.setAutoAttach",
                 json!({ "autoAttach": true, "waitForDebuggerOnStart": true, "flatten": true }),
             ),
+            // For Target.targetCrashed: a second word of a crash, where the page's own
+            // Inspector.targetCrashed does not arrive (seen on Windows).
+            cdp.send(None, "Target.setDiscoverTargets", json!({ "discover": true })),
         ];
         for call in setup {
             call.await?;
@@ -1380,6 +1383,11 @@ impl Handler {
             }
             "Fetch.requestPaused" => self.paused(session, p),
             "Inspector.targetCrashed" => self.crashed(session),
+            "Target.targetCrashed" => {
+                let target = text(p, "/targetId");
+                let session = self.shared.state().tab(target).map(|t| t.session.clone());
+                self.crashed(session.as_deref());
+            }
             "Page.frameNavigated" => self.navigated(session, p),
             "Page.navigatedWithinDocument" => {
                 let mut state = self.shared.state();

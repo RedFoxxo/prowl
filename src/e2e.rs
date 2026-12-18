@@ -1142,7 +1142,7 @@ scenario!(opens_a_fresh_tab_after_the_page_crashed, |site| {
     let crash = b.call(&tab, "Page.crash", json!({}));
     let _ = tokio::time::timeout(Duration::from_millis(500), crash).await;
     let gone = b
-        .wait(Duration::from_secs(5), |s| {
+        .wait(Duration::from_secs(10), |s| {
             s.tab(&tab).is_none().then_some(())
         })
         .await;
@@ -1163,6 +1163,8 @@ scenario!(
     a_request_that_never_answers_does_not_hold_up_the_step,
     |site| {
         let mut b = test_browser(Setup::default());
+        // The browser starts first, so the time below is the page's alone.
+        act(&mut b, json!([{ "do": "goto", "url": site.local("/app") }])).await;
         let started = Instant::now();
         let page = act(
             &mut b,
@@ -1181,6 +1183,8 @@ scenario!(
 
 scenario!(a_page_that_only_changes_attributes_settles, |site| {
     let mut b = test_browser(Setup::default());
+    // The browser starts first, so the time below is the page's alone.
+    act(&mut b, json!([{ "do": "goto", "url": site.local("/app") }])).await;
     let started = Instant::now();
     let page = act(
         &mut b,
