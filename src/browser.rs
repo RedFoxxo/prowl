@@ -19,6 +19,7 @@ use tokio::task::JoinHandle;
 use crate::cdp::{self, Cdp, Event};
 use crate::fetch;
 use crate::js;
+use crate::network::{self, Conditions, Rule};
 use crate::process::{self, Process};
 use crate::sites::{Refusal, Sites};
 
@@ -30,6 +31,10 @@ pub const REF_ATTR: &str = "data-prowl-ref";
 const VIEWPORT: (u32, u32) = (1280, 800);
 const KEEP_PROBLEMS: usize = 200;
 const KEEP_REQUESTS: usize = 500;
+/// A request open this long no longer holds up settling.
+const LONG_REQUEST: Duration = Duration::from_millis(1500);
+/// How much of a request's payload is kept (read_logs shows no more).
+pub const POST_DATA_CHARS: usize = 2000;
 /// Request failures that are not the site's fault: our own block, or a load the page cancelled.
 const QUIET_FAILURES: [&str; 3] = ["ERR_BLOCKED_BY_CLIENT", "ERR_ABORTED", "NS_BINDING_ABORTED"];
 const NO_SCREEN: &str = "There is no screen to show the browser on (no DISPLAY or WAYLAND_DISPLAY, e.g. over SSH), so it runs hidden.";
@@ -142,9 +147,20 @@ pub struct NetEntry {
 }
 
 impl NetEntry {
-    /// Document, fetch and XHR requests count for settling.
-    fn counted(&self) -> bool {
+    /// Document, fetch and XHR requests count for settling, until they answer or have been
+    /// open so long that they are a stream or a long poll, not a page still loading.
+    fn pending(&self) -> bool {
         matches!(self.kind.as_str(), "document" | "fetch" | "xhr")
+            && self.ms.is_none()
+            && !self.responded
+            && self.started.elapsed() < LONG_REQUEST
+    }
+}
+
+impl Tab {
+    /// Requests that settling waits for.
+    fn pending(&self) -> usize {
+        self.net.iter().filter(|e| e.pending()).count()
     }
 }
 
@@ -154,8 +170,6 @@ pub struct Tab {
     pub url: String,
     pub problems: VecDeque<Note>,
     pub net: VecDeque<NetEntry>,
-    /// Document, fetch and XHR requests still running, for settling.
-    inflight: usize,
     /// `seq` when the main frame last navigated.
     pub navigated: u64,
     /// The main frame's document, and the last document that reached DOMContentLoaded.
@@ -169,6 +183,9 @@ pub struct Tab {
     shown: bool,
     /// Its guard is on (interception, events, the mutation watch).
     guarded: bool,
+    /// What `act_page` set up for this tab's network; gone with the tab.
+    rules: Vec<Rule>,
+    conditions: Conditions,
 }
 
 /// Everything the browser's events change, read by the tools.
@@ -604,6 +621,83 @@ impl Browser {
         }
     }
 
+    /// Adds a mock or block rule to a tab's network.
+    pub async fn add_rule(&self, target: &str, rule: Rule) -> Result<(), String> {
+        self.change_tab(target, |tab| tab.rules.push(rule))?;
+        self.reinterpret(target).await
+    }
+
+    /// Changes a tab's connection (offline, latency, bandwidth).
+    pub async fn set_conditions(
+        &self,
+        target: &str,
+        change: impl FnOnce(&mut Conditions),
+    ) -> Result<(), String> {
+        self.change_tab(target, |tab| change(&mut tab.conditions))?;
+        self.emulate(target).await
+    }
+
+    /// Undoes every rule and condition of a tab's network.
+    pub async fn reset_network(&self, target: &str) -> Result<(), String> {
+        self.change_tab(target, |tab| {
+            tab.rules.clear();
+            tab.conditions = Conditions::default();
+        })?;
+        self.reinterpret(target).await?;
+        self.emulate(target).await
+    }
+
+    fn change_tab(&self, target: &str, change: impl FnOnce(&mut Tab)) -> Result<(), String> {
+        let mut state = self.shared.state();
+        let tab = state.tab_mut(target).ok_or("the tab is closed")?;
+        change(tab);
+        Ok(())
+    }
+
+    async fn emulate(&self, target: &str) -> Result<(), String> {
+        let params = self
+            .shared
+            .state()
+            .tab(target)
+            .map(|t| t.conditions.params())
+            .ok_or("the tab is closed")?;
+        self.call(target, "Network.emulateNetworkConditions", params)
+            .await
+            .map(|_| ())
+    }
+
+    /// Tells the tab and its out-of-process frames which requests to pause. A tab that cannot
+    /// be told is closed: it would run with a different interception than prowl thinks.
+    async fn reinterpret(&self, target: &str) -> Result<(), String> {
+        let patterns = interception(&self.shared, Some(target));
+        let sessions: Vec<String> = {
+            let state = self.shared.state();
+            let tab = state.tab(target).ok_or("the tab is closed")?;
+            std::iter::once(tab.session.clone())
+                .chain(
+                    state
+                        .frames
+                        .iter()
+                        .filter(|(_, owner)| owner.as_str() == target)
+                        .map(|(session, _)| session.clone()),
+                )
+                .collect()
+        };
+        for session in sessions {
+            let sent = self
+                .call_session(&session, "Fetch.enable", patterns.clone())
+                .await;
+            if let Err(why) = sent {
+                let _ = self.close_tab(target).await;
+                return Err(format!(
+                    "the network rules could not be applied ({}), so the tab was closed",
+                    error_text(&why)
+                ));
+            }
+        }
+        Ok(())
+    }
+
     /// Closes a tab and waits until it is gone.
     pub async fn close_tab(&self, target: &str) -> Result<(), String> {
         self.cdp()?
@@ -725,7 +819,7 @@ impl Browser {
             })
             .await;
             while !left().is_zero() && self.is_open(target) {
-                let inflight = self.shared.state().tab(target).map_or(0, |t| t.inflight);
+                let inflight = self.shared.state().tab(target).map_or(0, Tab::pending);
                 let quiet = self
                     .inpage(target, "quiet", &[])
                     .await
@@ -1390,7 +1484,6 @@ impl Handler {
                     url: text(p, "/targetInfo/url").to_string(),
                     problems: VecDeque::new(),
                     net: VecDeque::new(),
-                    inflight: 0,
                     navigated,
                     loader: String::new(),
                     ready_loader: String::new(),
@@ -1398,6 +1491,8 @@ impl Handler {
                     downloads: 0,
                     shown: false,
                     guarded: false,
+                    rules: Vec::new(),
+                    conditions: Conditions::default(),
                 });
                 state.current = Some(target.clone());
                 if announce {
@@ -1445,22 +1540,22 @@ impl Handler {
 
     /// What a new target's guard asks `Fetch.enable` for. It must succeed before the target
     /// is resumed: a target that runs without it is not covered by the consent rule.
-    fn interception(&self) -> Value {
-        #[cfg(test)]
-        if self.shared.break_guard.load(Ordering::Relaxed) {
-            return json!({ "patterns": "not a list" });
-        }
-        json!({ "patterns": [{ "urlPattern": "*", "resourceType": "Document", "requestStage": "Request" }] })
+    fn interception(&self, owner: Option<&str>) -> Value {
+        interception(&self.shared, owner)
     }
 
     fn guard_page(&self, session: String, target: String) {
         let c = self.cdp.clone();
-        let interception = c.send(Some(&session), "Fetch.enable", self.interception());
+        let interception = c.send(
+            Some(&session),
+            "Fetch.enable",
+            self.interception(Some(&target)),
+        );
         let shared = self.shared.clone();
         tokio::spawn(async move {
             let s = Some(session.as_str());
             let (width, height) = VIEWPORT;
-            let watch = format!("({INPAGE}).watch({})", json!(REF_ATTR));
+            let watch = format!("({INPAGE}).watch()");
             let enabled = interception.await;
             if let Err(why) = enabled {
                 refuse_unguarded(&c, &shared, &target, "tab", &why);
@@ -1499,7 +1594,12 @@ impl Handler {
 
     fn guard_frame(&self, session: String, target: String) {
         let c = self.cdp.clone();
-        let interception = c.send(Some(&session), "Fetch.enable", self.interception());
+        let owner = self.shared.state().frames.get(&session).cloned();
+        let interception = c.send(
+            Some(&session),
+            "Fetch.enable",
+            self.interception(owner.as_deref()),
+        );
         let shared = self.shared.clone();
         tokio::spawn(async move {
             let s = Some(session.as_str());
@@ -1529,13 +1629,34 @@ impl Handler {
         });
     }
 
-    /// A document request, held until it is checked.
+    /// A request held until it is checked: documents against the allowed sites, always, and
+    /// then (or for other requests, while the tab has rules) against the tab's mock and block rules.
     fn paused(&self, session: Option<&str>, p: &Value) {
         let url = text(p, "/request/url");
         let request = json!({ "requestId": text(p, "/requestId") });
-        let refusal = self.shared.sites.read().unwrap().check(url).err();
+        // Only a request that says it is not a document skips the consent check.
+        let kind = text(p, "/resourceType");
+        let refusal = if kind.is_empty() || kind == "Document" {
+            self.shared.sites.read().unwrap().check(url).err()
+        } else {
+            None
+        };
         let Some(refusal) = refusal else {
-            self.fire(session, "Fetch.continueRequest", request);
+            let rule = session.and_then(|s| {
+                let state = self.shared.state();
+                let tab = state.tab_of_session(s).or_else(|| {
+                    let owner = state.frames.get(s)?;
+                    state.tabs.iter().position(|t| &t.target == owner)
+                })?;
+                network::rule_for(&state.tabs[tab].rules, url).cloned()
+            });
+            match rule {
+                Some(rule) => {
+                    let (method, params) = rule.handling(text(p, "/requestId"));
+                    self.fire(session, method, params);
+                }
+                None => self.fire(session, "Fetch.continueRequest", request),
+            }
             return;
         };
         let mut request = request;
@@ -1681,7 +1802,7 @@ impl Handler {
             post_data: p
                 .pointer("/request/postData")
                 .and_then(Value::as_str)
-                .map(String::from),
+                .map(|data| js::cut(data, POST_DATA_CHARS)),
             has_post_data: p
                 .pointer("/request/hasPostData")
                 .and_then(Value::as_bool)
@@ -1691,9 +1812,6 @@ impl Handler {
             request_id: request_id.to_string(),
         };
         let tab = &mut state.tabs[i];
-        if entry.counted() {
-            tab.inflight += 1;
-        }
         tab.net.push_back(entry);
         if tab.net.len() > KEEP_REQUESTS {
             tab.net.pop_front();
@@ -1759,9 +1877,6 @@ impl Handler {
             return;
         };
         entry.ms = Some(entry.started.elapsed().as_millis());
-        if entry.counted() {
-            tab.inflight = tab.inflight.saturating_sub(1);
-        }
         let Some(failure) = failure else { return };
         entry.failure = Some(failure.to_string());
         let line = format!(
@@ -1832,6 +1947,22 @@ impl Handler {
 
 /// A new target whose interception could not be turned on is not resumed: its tab is closed
 /// and never used. A target that was already gone needs nothing.
+/// The patterns a session asks `Fetch.enable` for: documents always, and every request of a tab
+/// while `act_page` rules (mock, block) are active on it. The consent check applies to documents
+/// only, and runs before any rule.
+fn interception(shared: &Shared, owner: Option<&str>) -> Value {
+    #[cfg(test)]
+    if shared.break_guard.load(Ordering::Relaxed) {
+        return json!({ "patterns": "not a list" });
+    }
+    let ruled = owner.is_some_and(|t| shared.state().tab(t).is_some_and(|t| !t.rules.is_empty()));
+    if ruled {
+        json!({ "patterns": [{ "urlPattern": "*", "requestStage": "Request" }] })
+    } else {
+        json!({ "patterns": [{ "urlPattern": "*", "resourceType": "Document", "requestStage": "Request" }] })
+    }
+}
+
 fn refuse_unguarded(c: &Cdp, shared: &Arc<Shared>, tab: &str, what: &str, why: &str) {
     let gone = why.contains("not found") || why.contains("closed") || why.contains("No target");
     if !gone {

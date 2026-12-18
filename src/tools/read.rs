@@ -3,7 +3,7 @@
 use serde_json::{Value, json};
 
 use super::{ToolResult, UNTRUSTED, current_page, failure, header, snapshot, text};
-use crate::browser::{Browser, NetEntry, REF_ATTR, error_text, short_url};
+use crate::browser::{Browser, NetEntry, POST_DATA_CHARS, REF_ATTR, error_text, short_url};
 use crate::format::page as paginate;
 use crate::js;
 
@@ -157,7 +157,7 @@ async fn detail(browser: &Browser, entry: &NetEntry, base: &str) -> String {
             .and_then(|p| p.get("postData").and_then(Value::as_str).map(String::from));
     }
     if let Some(sent) = sent.filter(|s| !s.is_empty()) {
-        out.push(format!("sent: {}", js::cut(&sent, 2000)));
+        out.push(format!("sent: {}", js::cut(&sent, POST_DATA_CHARS)));
     }
     let content_type = entry.content_type.clone().unwrap_or_default();
     if entry.responded && !content_type.is_empty() {

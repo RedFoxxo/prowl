@@ -93,7 +93,7 @@
   },
   {
     "name": "act_page",
-    "description": "Run steps in the browser, in order, stopping at the first that fails: goto url, click/fill/type/press/select/check/uncheck/hover/upload/scroll ref, wait for text or ms, back, forward, reload, tab index, close_tab, dialog (how to answer the next confirm or prompt; they are dismissed otherwise), show/hide the browser window (show it so the user signs in to a service themselves instead of giving you their password). Local sites (localhost, 127.0.0.1) open freely; any other site only after grant_site. Answers with what changed on the page (or the new page after a navigation), new console errors, failed requests and downloads.",
+    "description": "Run steps in the browser, in order, stopping at the first that fails: goto url, click/fill/type/press/select/check/uncheck/hover/upload/scroll ref, wait for text or ms, back, forward, reload, tab index, close_tab, dialog (how to answer the next confirm or prompt; they are dismissed otherwise), show/hide the browser window (show it so the user signs in to a service themselves instead of giving you their password), mock (answer requests matching url with status, headers, body; they never reach the server), block url, offline, throttle (ms latency, kbps), reset_network (they affect the current tab until reset or closed; a mock never opens a site that is not allowed). Local sites (localhost, 127.0.0.1) open freely; any other site only after grant_site. Answers with what changed on the page (or the new page after a navigation), new console errors, failed requests and downloads.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -126,7 +126,12 @@
                   "close_tab",
                   "dialog",
                   "show",
-                  "hide"
+                  "hide",
+                  "mock",
+                  "block",
+                  "offline",
+                  "throttle",
+                  "reset_network"
                 ]
               },
               "ref": {
@@ -135,7 +140,7 @@
                 "pattern": "^e\\d+$"
               },
               "url": {
-                "description": "goto",
+                "description": "goto: address · mock/block: text the request URL contains, * matches anything",
                 "type": "string"
               },
               "value": {
@@ -166,6 +171,32 @@
               },
               "double": {
                 "description": "click: double click",
+                "type": "boolean"
+              },
+              "status": {
+                "description": "mock: HTTP status (default 200)",
+                "type": "integer",
+                "minimum": 100,
+                "maximum": 599
+              },
+              "headers": {
+                "description": "mock: response headers",
+                "type": "object",
+                "additionalProperties": {
+                  "type": "string"
+                }
+              },
+              "body": {
+                "description": "mock: response body",
+                "type": "string"
+              },
+              "kbps": {
+                "description": "throttle: bandwidth in kilobits per second",
+                "type": "integer",
+                "minimum": 1
+              },
+              "on": {
+                "description": "offline: true (default) or false",
                 "type": "boolean"
               }
             },

@@ -10,12 +10,13 @@ use super::args::Args;
 use super::{ToolResult, UNTRUSTED, element_ref, failure, header, snapshot, text};
 use crate::browser::{Browser, INPAGE, REF_ATTR, error_text};
 use crate::format::{diff_lines, paginate};
+use crate::network::Rule;
 use crate::sites::{has_scheme, host_of, is_local_host};
 use crate::{js, keys};
 
-pub const DESCRIPTION: &str = "Run steps in the browser, in order, stopping at the first that fails: goto url, click/fill/type/press/select/check/uncheck/hover/upload/scroll ref, wait for text or ms, back, forward, reload, tab index, close_tab, dialog (how to answer the next confirm or prompt; they are dismissed otherwise), show/hide the browser window (show it so the user signs in to a service themselves instead of giving you their password). Local sites (localhost, 127.0.0.1) open freely; any other site only after grant_site. Answers with what changed on the page (or the new page after a navigation), new console errors, failed requests and downloads.";
+pub const DESCRIPTION: &str = "Run steps in the browser, in order, stopping at the first that fails: goto url, click/fill/type/press/select/check/uncheck/hover/upload/scroll ref, wait for text or ms, back, forward, reload, tab index, close_tab, dialog (how to answer the next confirm or prompt; they are dismissed otherwise), show/hide the browser window (show it so the user signs in to a service themselves instead of giving you their password), mock (answer requests matching url with status, headers, body; they never reach the server), block url, offline, throttle (ms latency, kbps), reset_network (they affect the current tab until reset or closed; a mock never opens a site that is not allowed). Local sites (localhost, 127.0.0.1) open freely; any other site only after grant_site. Answers with what changed on the page (or the new page after a navigation), new console errors, failed requests and downloads.";
 
-const ACTIONS: [&str; 20] = [
+const ACTIONS: [&str; 25] = [
     "goto",
     "click",
     "fill",
@@ -36,6 +37,11 @@ const ACTIONS: [&str; 20] = [
     "dialog",
     "show",
     "hide",
+    "mock",
+    "block",
+    "offline",
+    "throttle",
+    "reset_network",
 ];
 
 /// Budget for the page printed after a navigation; read_page pages through the rest.
@@ -49,13 +55,18 @@ pub fn step_schema() -> Value {
     json!({ "type": "object", "properties": {
         "do": { "type": "string", "enum": ACTIONS },
         "ref": { "description": "Element ref from read_page", "type": "string", "pattern": "^e\\d+$" },
-        "url": { "description": "goto", "type": "string" },
+        "url": { "description": "goto: address · mock/block: text the request URL contains, * matches anything", "type": "string" },
         "value": { "description": "fill/type: text · select: option label or value · press: key, e.g. Enter, Control+A · wait: text to appear · scroll: up, down, top, bottom · dialog: prompt answer", "type": "string" },
         "files": { "description": "upload: local file paths", "type": "array", "items": { "type": "string" } },
         "ms": { "description": "wait: milliseconds, or the timeout for value", "type": "integer", "minimum": 0, "maximum": 30000 },
         "index": { "description": "tab: tab number", "type": "integer", "minimum": 0 },
         "accept": { "description": "dialog: accept (true) or dismiss the next dialog", "type": "boolean" },
         "double": { "description": "click: double click", "type": "boolean" },
+        "status": { "description": "mock: HTTP status (default 200)", "type": "integer", "minimum": 100, "maximum": 599 },
+        "headers": { "description": "mock: response headers", "type": "object", "additionalProperties": { "type": "string" } },
+        "body": { "description": "mock: response body", "type": "string" },
+        "kbps": { "description": "throttle: bandwidth in kilobits per second", "type": "integer", "minimum": 1 },
+        "on": { "description": "offline: true (default) or false", "type": "boolean" },
     }, "required": ["do"] })
 }
 
@@ -69,6 +80,11 @@ pub struct Step {
     index: Option<usize>,
     accept: Option<bool>,
     double: bool,
+    status: Option<u16>,
+    headers: Vec<(String, String)>,
+    body: Option<String>,
+    kbps: Option<u64>,
+    on: Option<bool>,
 }
 
 pub fn parse(args: &Args) -> Result<Vec<Step>, String> {
@@ -90,8 +106,23 @@ pub fn parse(args: &Args) -> Result<Vec<Step>, String> {
         };
         let step = Args::at(map, format!("steps.{i}"));
         step.only(&[
-            "do", "ref", "url", "value", "files", "ms", "index", "accept", "double",
+            "do", "ref", "url", "value", "files", "ms", "index", "accept", "double", "status",
+            "headers", "body", "kbps", "on",
         ])?;
+        let headers = match step.get("headers") {
+            None => Vec::new(),
+            Some(headers) => {
+                let wrong = || format!("{}: expected text values", step.name("headers"));
+                let map = headers.as_object().ok_or_else(wrong)?;
+                map.iter()
+                    .map(|(k, v)| {
+                        v.as_str()
+                            .map(|v| (k.clone(), v.to_string()))
+                            .ok_or_else(wrong)
+                    })
+                    .collect::<Result<Vec<_>, _>>()?
+            }
+        };
         step.required("do")?;
         let files = match step.get("files") {
             None => None,
@@ -115,6 +146,11 @@ pub fn parse(args: &Args) -> Result<Vec<Step>, String> {
             index: step.integer("index", 0.0, f64::MAX)?.map(|n| n as usize),
             accept: step.boolean("accept")?,
             double: step.boolean("double")?.unwrap_or(false),
+            status: step.integer("status", 100.0, 599.0)?.map(|n| n as u16),
+            headers,
+            body: step.string("body")?.map(String::from),
+            kbps: step.integer("kbps", 1.0, f64::MAX)?.map(|n| n as u64),
+            on: step.boolean("on")?,
         });
     }
     Ok(steps)
@@ -554,9 +590,57 @@ async fn run_step(browser: &mut Browser, page: &str, s: &Step) -> Result<Option<
                 ));
             }
         }
+        "mock" => {
+            let pattern = pattern(&s.url, s.action)?;
+            browser
+                .add_rule(
+                    page,
+                    Rule::Mock {
+                        pattern,
+                        status: s.status.unwrap_or(200),
+                        headers: s.headers.clone(),
+                        body: s.body.clone().unwrap_or_default(),
+                    },
+                )
+                .await?;
+        }
+        "block" => {
+            let pattern = pattern(&s.url, s.action)?;
+            browser.add_rule(page, Rule::Block { pattern }).await?;
+        }
+        "offline" => {
+            let offline = s.on.unwrap_or(true);
+            browser
+                .set_conditions(page, |c| c.offline = offline)
+                .await?;
+            return Ok(Some(if offline { "on" } else { "off" }.into()));
+        }
+        "throttle" => {
+            if s.ms.is_none() && s.kbps.is_none() {
+                return Err("throttle needs ms and/or kbps".into());
+            }
+            let (latency, kbps) = (s.ms.unwrap_or(0), s.kbps);
+            browser
+                .set_conditions(page, |c| {
+                    c.latency_ms = latency;
+                    c.kbps = kbps;
+                })
+                .await?;
+        }
+        "reset_network" => browser.reset_network(page).await?,
         _ => unreachable!("parse accepts only ACTIONS"),
     }
     Ok(None)
+}
+
+/// The URL pattern of a mock or block step.
+fn pattern(url: &Option<String>, action: &str) -> Result<String, String> {
+    match url.as_deref() {
+        Some(url) if !url.is_empty() => Ok(url.to_string()),
+        _ => Err(format!(
+            "{action} needs url (text the request URL contains)"
+        )),
+    }
 }
 
 fn label(s: &Step) -> String {
@@ -572,6 +656,14 @@ fn label(s: &Step) -> String {
         format!("\"{}\"", short(v))
     } else if let Some(index) = s.index {
         index.to_string()
+    } else if s.action == "throttle" {
+        let ms = s.ms.map(|ms| format!("{ms} ms"));
+        let kbps = s.kbps.map(|k| format!("{k} kbps"));
+        [ms, kbps]
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>()
+            .join(", ")
     } else if let Some(ms) = s.ms {
         ms.to_string()
     } else {
@@ -598,7 +690,9 @@ pub async fn run(browser: &mut Browser, steps: Vec<Step>) -> ToolResult {
             .unwrap()
             .allows(&browser.url(page))
     };
-    let before = if allowed(browser, &page) {
+    // A first step that opens a page makes the "before" of the diff useless: that page is printed.
+    let opens_page = steps.first().is_some_and(|s| s.action == "goto");
+    let before = if !opens_page && allowed(browser, &page) {
         snapshot(browser, &page, None)
             .await
             .ok()
@@ -610,6 +704,7 @@ pub async fn run(browser: &mut Browser, steps: Vec<Step>) -> ToolResult {
     let start_url = browser.url(&page);
     let start_page = page.clone();
     let mut results = Vec::new();
+    let mut first_failed = false;
     for (i, s) in steps.iter().enumerate() {
         match run_step(browser, &page, s).await {
             Ok(note) => results.push(format!(
@@ -618,6 +713,7 @@ pub async fn run(browser: &mut Browser, steps: Vec<Step>) -> ToolResult {
                 note.map(|n| format!(": {n}")).unwrap_or_default()
             )),
             Err(error) => {
+                first_failed |= i == 0;
                 results.push(format!("✗ {}: {}", label(s), error_text(&error)));
                 if i < steps.len() - 1 {
                     results.push(format!("({} later steps not run)", steps.len() - 1 - i));
@@ -665,7 +761,12 @@ pub async fn run(browser: &mut Browser, steps: Vec<Step>) -> ToolResult {
     if !marked {
         out.push(UNTRUSTED.into());
     }
-    if page != start_page || browser.url(&page) != start_url {
+    // Without a "before", a first goto that failed left the page as it was.
+    if opens_page && first_failed {
+        out.push("no visible change".into());
+        return text(out.join("\n"));
+    }
+    if opens_page || page != start_page || browser.url(&page) != start_url {
         out.push("page:".into());
         out.push(paginate(&after, 0, NAV_CHARS, "read_page offset="));
         return text(out.join("\n"));

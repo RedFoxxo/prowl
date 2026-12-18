@@ -317,14 +317,15 @@
         return { lines: out };
   },
 
-  /** Installed before any page script: records when the document last changed, for settling. */
-  watch(refAttr) {
+  /** Installed before any page script: records when the document's elements or text last changed, for settling. */
+  watch() {
     const w = window
     if (w.__prowlChanged !== undefined) return
     w.__prowlChanged = performance.now()
-    new MutationObserver((records) => {
-      if (records.some((r) => r.attributeName !== refAttr)) w.__prowlChanged = performance.now()
-    }).observe(document, { subtree: true, childList: true, attributes: true, characterData: true })
+    // Attributes are left out: a spinner or a ticking class would keep the page "busy" for ever.
+    new MutationObserver(() => {
+      w.__prowlChanged = performance.now()
+    }).observe(document, { subtree: true, childList: true, characterData: true })
   },
 
   /** Milliseconds since the document last changed; -1 when nothing watches it. */

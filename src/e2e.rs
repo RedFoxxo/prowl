@@ -139,6 +139,13 @@ const a = document.createElement('a'); a.href = url; a.download = 'blob.html'; a
 </script>"#
                 .into(),
         ),
+        // Pages that keep a request open, or keep changing an attribute, for ever.
+        "/probe/longpoll" => html(
+            r#"<!doctype html><title>Poll</title><h1>Polling</h1><script>fetch('/hang')</script>"#.into(),
+        ),
+        "/probe/spinner" => html(
+            r#"<!doctype html><title>Spinner</title><h1>Spinning</h1><div id="s"></div><script>let n = 0; setInterval(() => { s.className = 'turn' + n++ }, 40)</script>"#.into(),
+        ),
         "/rerender" => html(
             r#"<!doctype html><title>Rerender</title><div id="box"><button id="b">Old</button></div>
 <script>b.onclick = () => { box.innerHTML = '<button>New</button>' }</script>"#
@@ -183,6 +190,11 @@ async fn start_site() -> Site {
                     .unwrap_or("")
                     .to_string();
                 seen.lock().unwrap().push(format!("{host} {path}"));
+                if path == "/hang" {
+                    // A long poll: the headers never come.
+                    tokio::time::sleep(Duration::from_secs(30)).await;
+                    return;
+                }
                 let (status, kind, headers, body) = page(&path, &host, port);
                 let mut answer = format!(
                     "HTTP/1.1 {status} X\r\ncontent-type: {kind}\r\ncontent-length: {}\r\nconnection: close\r\n",
@@ -1144,5 +1156,290 @@ scenario!(opens_a_fresh_tab_after_the_page_crashed, |site| {
         b.events_since(0)
     );
     assert!(started.elapsed() < Duration::from_secs(15));
+    b.close().await;
+});
+
+scenario!(
+    a_request_that_never_answers_does_not_hold_up_the_step,
+    |site| {
+        let mut b = test_browser(Setup::default());
+        let started = Instant::now();
+        let page = act(
+            &mut b,
+            json!([{ "do": "goto", "url": site.local("/probe/longpoll") }]),
+        )
+        .await;
+        assert!(page.contains("# Polling"), "{page}");
+        assert!(
+            started.elapsed() < Duration::from_secs(4),
+            "{:?}",
+            started.elapsed()
+        );
+        b.close().await;
+    }
+);
+
+scenario!(a_page_that_only_changes_attributes_settles, |site| {
+    let mut b = test_browser(Setup::default());
+    let started = Instant::now();
+    let page = act(
+        &mut b,
+        json!([{ "do": "goto", "url": site.local("/probe/spinner") }]),
+    )
+    .await;
+    assert!(page.contains("# Spinning"), "{page}");
+    assert!(
+        started.elapsed() < Duration::from_secs(3),
+        "{:?}",
+        started.elapsed()
+    );
+    b.close().await;
+});
+
+scenario!(keeps_only_the_start_of_a_large_request_payload, |site| {
+    let mut b = test_browser(Setup::default());
+    act(&mut b, json!([{ "do": "goto", "url": site.local("/app") }])).await;
+    call(
+        &mut b,
+        "exec_script",
+        json!({ "code": "fetch('/api/fail', { method: 'POST', body: 'x'.repeat(10000) }).catch(() => {})" }),
+    )
+    .await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let network = call(
+        &mut b,
+        "read_logs",
+        json!({ "network": true, "filter": "/api/" }),
+    )
+    .await
+    .text();
+    let id: u64 = network
+        .lines()
+        .find(|l| l.contains("/api/fail"))
+        .and_then(|l| l.trim_start_matches('#').split_whitespace().next())
+        .and_then(|n| n.parse().ok())
+        .unwrap_or_else(|| panic!("{network}"));
+    let detail = call(&mut b, "read_logs", json!({ "request": id }))
+        .await
+        .text();
+    let sent = detail
+        .lines()
+        .find(|l| l.starts_with("sent: "))
+        .unwrap_or_else(|| panic!("{detail}"));
+    assert!(sent.len() < 2100 && sent.ends_with('…'), "{}", sent.len());
+    b.close().await;
+});
+
+scenario!(a_failed_first_goto_says_nothing_changed, |site| {
+    let mut b = test_browser(Setup::default());
+    act(&mut b, json!([{ "do": "goto", "url": site.local("/app") }])).await;
+    let refused = act(
+        &mut b,
+        json!([{ "do": "goto", "url": site.other("site.test", "/page") }]),
+    )
+    .await;
+    assert!(
+        refused.contains("site.test is not allowed yet"),
+        "{refused}"
+    );
+    assert!(refused.contains("no visible change"), "{refused}");
+    assert!(!refused.contains("# Orders"), "{refused}");
+    b.close().await;
+});
+
+/// The Save button on /app posts to /api/fail, which the site answers with a 500.
+async fn save(b: &mut Browser, page: &str) -> String {
+    act(
+        b,
+        json!([{ "do": "click", "ref": ref_of(page, r#"button "Save""#) }]),
+    )
+    .await
+}
+
+scenario!(
+    a_mocked_request_gets_the_mock_and_never_reaches_the_site,
+    |site| {
+        let mut b = test_browser(Setup::default());
+        let page = act(&mut b, json!([{ "do": "goto", "url": site.local("/app") }])).await;
+        let set = act(
+        &mut b,
+        json!([{ "do": "mock", "url": "/api/*", "status": 201, "headers": { "x-mock": "yes" }, "body": "{\"ok\":true}" }]),
+    )
+    .await;
+        assert!(set.contains("✓ mock /api/*"), "{set}");
+        site.clear();
+        let clicked = save(&mut b, &page).await;
+        assert!(!clicked.contains("/api/fail → 500"), "{clicked}");
+        let network = call(
+            &mut b,
+            "read_logs",
+            json!({ "network": true, "filter": "/api/" }),
+        )
+        .await
+        .text();
+        assert!(network.contains(" POST 201 fetch "), "{network}");
+        let id: u64 = network
+            .lines()
+            .find(|l| l.contains("/api/fail"))
+            .and_then(|l| l.trim_start_matches('#').split_whitespace().next())
+            .and_then(|n| n.parse().ok())
+            .unwrap();
+        let detail = call(&mut b, "read_logs", json!({ "request": id }))
+            .await
+            .text();
+        assert!(detail.contains(r#"body: {"ok":true}"#), "{detail}");
+        assert!(
+            !site.requests().iter().any(|r| r.contains("/api/fail")),
+            "{:?}",
+            site.requests()
+        );
+        b.close().await;
+    }
+);
+
+scenario!(a_blocked_request_fails_and_never_reaches_the_site, |site| {
+    let mut b = test_browser(Setup::default());
+    let page = act(&mut b, json!([{ "do": "goto", "url": site.local("/app") }])).await;
+    act(&mut b, json!([{ "do": "block", "url": "/api/fail" }])).await;
+    site.clear();
+    let clicked = save(&mut b, &page).await;
+    assert!(clicked.contains("POST /api/fail failed"), "{clicked}");
+    assert!(
+        !site.requests().iter().any(|r| r.contains("/api/fail")),
+        "{:?}",
+        site.requests()
+    );
+    b.close().await;
+});
+
+scenario!(offline_stops_requests_until_switched_off, |site| {
+    let mut b = test_browser(Setup::default());
+    let page = act(&mut b, json!([{ "do": "goto", "url": site.local("/app") }])).await;
+    let on = act(&mut b, json!([{ "do": "offline" }])).await;
+    assert!(on.contains("✓ offline: on"), "{on}");
+    site.clear();
+    let clicked = save(&mut b, &page).await;
+    assert!(clicked.contains("POST /api/fail failed"), "{clicked}");
+    assert!(site.requests().is_empty(), "{:?}", site.requests());
+    act(&mut b, json!([{ "do": "offline", "on": false }])).await;
+    let clicked = save(&mut b, &page).await;
+    assert!(clicked.contains("/api/fail → 500"), "{clicked}");
+    assert!(site.requests().iter().any(|r| r.contains("/api/fail")));
+    b.close().await;
+});
+
+scenario!(throttle_adds_latency, |site| {
+    let mut b = test_browser(Setup::default());
+    let page = act(&mut b, json!([{ "do": "goto", "url": site.local("/app") }])).await;
+    let refused = act(&mut b, json!([{ "do": "throttle" }])).await;
+    assert!(
+        refused.contains("throttle needs ms and/or kbps"),
+        "{refused}"
+    );
+    let set = act(&mut b, json!([{ "do": "throttle", "ms": 1500 }])).await;
+    assert!(set.contains("✓ throttle 1500 ms"), "{set}");
+    let started = Instant::now();
+    let clicked = save(&mut b, &page).await;
+    assert!(clicked.contains("/api/fail → 500"), "{clicked}");
+    assert!(
+        started.elapsed() >= Duration::from_millis(1400),
+        "{:?}",
+        started.elapsed()
+    );
+    b.close().await;
+});
+
+scenario!(reset_network_undoes_mocks_blocks_and_conditions, |site| {
+    let mut b = test_browser(Setup::default());
+    let page = act(&mut b, json!([{ "do": "goto", "url": site.local("/app") }])).await;
+    act(
+        &mut b,
+        json!([{ "do": "mock", "url": "/api/", "status": 200 }, { "do": "offline" }]),
+    )
+    .await;
+    let reset = act(&mut b, json!([{ "do": "reset_network" }])).await;
+    assert!(reset.contains("✓ reset_network"), "{reset}");
+    site.clear();
+    let clicked = save(&mut b, &page).await;
+    assert!(clicked.contains("/api/fail → 500"), "{clicked}");
+    assert!(site.requests().iter().any(|r| r.contains("/api/fail")));
+    b.close().await;
+});
+
+scenario!(rules_belong_to_the_tab_they_were_set_on, |site| {
+    let mut b = test_browser(Setup::default());
+    act(&mut b, json!([{ "do": "goto", "url": site.local("/app") }])).await;
+    act(
+        &mut b,
+        json!([{ "do": "mock", "url": "/api/fail", "status": 200 }, { "do": "offline" }]),
+    )
+    .await;
+    // A second tab: no rule of the first one applies.
+    call(
+        &mut b,
+        "exec_script",
+        json!({ "code": "window.open('/app')" }),
+    )
+    .await;
+    act(
+        &mut b,
+        json!([{ "do": "wait", "ms": 800 }, { "do": "tab", "index": 1 }]),
+    )
+    .await;
+    let second = read(&mut b).await;
+    assert!(second.contains("# Orders"), "{second}");
+    site.clear();
+    let clicked = save(&mut b, &second).await;
+    assert!(clicked.contains("/api/fail → 500"), "{clicked}");
+    b.close().await;
+});
+
+scenario!(a_mock_never_opens_a_site_that_is_not_allowed, |site| {
+    let mut b = test_browser(Setup::default());
+    let page = act(&mut b, json!([{ "do": "goto", "url": site.local("/app") }])).await;
+    act(
+        &mut b,
+        json!([{ "do": "mock", "url": "site.test", "body": "<h1>Fake</h1>", "headers": { "content-type": "text/html" } }]),
+    )
+    .await;
+    site.clear();
+    // goto is refused; so are a link redirecting there and a popup opening it.
+    let direct = act(
+        &mut b,
+        json!([{ "do": "goto", "url": site.other("site.test", "/page") }]),
+    )
+    .await;
+    assert!(direct.contains("site.test is not allowed yet"), "{direct}");
+    let linked = act(
+        &mut b,
+        json!([{ "do": "click", "ref": ref_of(&page, "Redirect away") }]),
+    )
+    .await;
+    assert!(!linked.contains("Fake"), "{linked}");
+    let popped = act(
+        &mut b,
+        json!([{ "do": "click", "ref": ref_of(&page, r#"button "Popup""#) }]),
+    )
+    .await;
+    assert!(!popped.contains("Fake"), "{popped}");
+    assert!(!read(&mut b).await.contains("Fake"));
+    assert!(
+        !site.requests().iter().any(|r| r.starts_with("site.test")),
+        "{:?}",
+        site.requests()
+    );
+    // Once the user allows the site, the mock answers for it.
+    call(&mut b, "grant_site", json!({ "site": "site.test" })).await;
+    let mocked = act(
+        &mut b,
+        json!([{ "do": "goto", "url": site.other("site.test", "/page") }]),
+    )
+    .await;
+    assert!(mocked.contains("# Fake"), "{mocked}");
+    assert!(
+        !site.requests().iter().any(|r| r.starts_with("site.test")),
+        "{:?}",
+        site.requests()
+    );
     b.close().await;
 });

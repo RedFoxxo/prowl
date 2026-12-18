@@ -10,6 +10,7 @@ mod format;
 mod js;
 mod keys;
 mod mcp;
+mod network;
 mod process;
 mod sites;
 mod tools;
