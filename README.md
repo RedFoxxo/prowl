@@ -87,7 +87,7 @@ It then runs `prowl install`, which downloads
 
 | Variable | Effect |
 |---|---|
-| `PROWL_VERSION` | Install a given release, e.g. `PROWL_VERSION=2.0.0` |
+| `PROWL_VERSION` | Install a given release, e.g. `PROWL_VERSION=2.1.0` |
 | `PROWL_INSTALL_DIR` | Install into another folder |
 | `PROWL_NO_MODIFY_PATH=1` | Leave your `PATH` alone |
 
@@ -128,7 +128,7 @@ gh attestation verify prowl-linux-x64 --repo RedFoxxo/prowl
 
 - 🦀 With Rust: `cargo install prowl-mcp --locked` (the crate is `prowl-mcp`;
   the program is `prowl`), or
-  `cargo install --git https://github.com/RedFoxxo/prowl --tag v2.0.0 --locked`.
+  `cargo install --git https://github.com/RedFoxxo/prowl --tag v2.1.0 --locked`.
 - 🐳 Docker: `docker build -t prowl .` in a clone. The image lists the tools,
   which is what MCP directories need; it is an Alpine image, where Chrome for
   Testing does not run, so install prowl on the machine that browses.

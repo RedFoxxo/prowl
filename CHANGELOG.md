@@ -4,7 +4,7 @@ Versions follow [Semantic Versioning](https://semver.org/). The version lives in
 `Cargo.toml` and is reported by `prowl --version` and to MCP clients in the
 server handshake.
 
-## Unreleased
+## 2.1.0 — 2026-12-18
 
 - TLS prefers post-quantum key exchange (X25519MLKEM768) with aws-lc-rs instead of
   ring (also used for the browser download's SHA-256). The Linux release binary
