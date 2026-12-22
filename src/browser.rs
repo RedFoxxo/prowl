@@ -1665,11 +1665,11 @@ impl Handler {
                     let owner = state.frames.get(s)?;
                     state.tabs.iter().position(|t| &t.target == owner)
                 })?;
-                network::rule_for(&state.tabs[tab].rules, url).cloned()
+                network::rule_for(&state.tabs[tab].rules, url, kind).cloned()
             });
             match rule {
                 Some(rule) => {
-                    let (method, params) = rule.handling(text(p, "/requestId"));
+                    let (method, params) = rule.handling(text(p, "/requestId"), kind);
                     self.fire(session, method, params);
                 }
                 None => self.fire(session, "Fetch.continueRequest", request),

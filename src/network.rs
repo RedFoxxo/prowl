@@ -6,6 +6,31 @@
 
 use serde_json::{Value, json};
 
+/// The resource types (as `Fetch.requestPaused` names them) a mock may answer. A mock never
+/// supplies anything the browser runs or applies by itself (scripts, style sheets, workers).
+const MOCKABLE: [&str; 11] = [
+    "Document",
+    "XHR",
+    "Fetch",
+    "Preflight",
+    "Image",
+    "Font",
+    "Media",
+    "TextTrack",
+    "Manifest",
+    "EventSource",
+    // `navigator.sendBeacon`: a mocked tracking call must not reach the real server.
+    "Ping",
+];
+
+/// Added to every mocked document: the body is the model's, and running it would be
+/// `exec_script` under another name. Not `sandbox`, which would also stop the timers
+/// prowl's own in-page code needs.
+const NO_SCRIPTS: (&str, &str) = (
+    "content-security-policy",
+    "script-src 'none'; object-src 'none'",
+);
+
 /// A rule for requests whose URL matches `pattern`.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Rule {
@@ -28,7 +53,7 @@ impl Rule {
     }
 
     /// The Fetch call that handles a paused request this rule matched.
-    pub fn handling(&self, request_id: &str) -> (&'static str, Value) {
+    pub fn handling(&self, request_id: &str, resource_type: &str) -> (&'static str, Value) {
         match self {
             Rule::Block { .. } => (
                 "Fetch.failRequest",
@@ -58,6 +83,11 @@ impl Rule {
                     headers.push(("access-control-allow-origin".into(), "*".into()));
                     headers.push(("access-control-allow-methods".into(), "*".into()));
                     headers.push(("access-control-allow-headers".into(), "*".into()));
+                }
+                // Several policies only restrict further, so the mock's own cannot loosen it.
+                // First, so that no odd header of the mock can cut it off.
+                if resource_type == "Document" {
+                    headers.insert(0, (NO_SCRIPTS.0.into(), NO_SCRIPTS.1.into()));
                 }
                 let headers: Vec<Value> = headers
                     .iter()
@@ -89,9 +119,15 @@ pub fn url_matches(pattern: &str, url: &str) -> bool {
     true
 }
 
-/// The newest rule that matches wins, so a later `mock` overrides an earlier one.
-pub fn rule_for<'a>(rules: &'a [Rule], url: &str) -> Option<&'a Rule> {
-    rules.iter().rev().find(|r| url_matches(r.pattern(), url))
+/// The newest rule that matches wins, so a later `mock` overrides an earlier one. For a type
+/// that is not mocked, mock rules do not exist.
+pub fn rule_for<'a>(rules: &'a [Rule], url: &str, resource_type: &str) -> Option<&'a Rule> {
+    let mockable = MOCKABLE.contains(&resource_type);
+    rules
+        .iter()
+        .rev()
+        .filter(|r| mockable || !matches!(r, Rule::Mock { .. }))
+        .find(|r| url_matches(r.pattern(), url))
 }
 
 /// Connection conditions of a tab.
@@ -162,14 +198,23 @@ mod tests {
             },
         ];
         assert!(matches!(
-            rule_for(&rules, "http://x/api/a"),
+            rule_for(&rules, "http://x/api/a", "Fetch"),
             Some(Rule::Mock { .. })
         ));
         assert!(matches!(
-            rule_for(&rules, "http://x/api/b"),
+            rule_for(&rules, "http://x/api/b", "Fetch"),
             Some(Rule::Block { .. })
         ));
-        assert!(rule_for(&rules, "http://x/other").is_none());
+        assert!(rule_for(&rules, "http://x/other", "Fetch").is_none());
+        for kind in ["Script", "Stylesheet", "Other", ""] {
+            assert!(
+                matches!(
+                    rule_for(&rules, "http://x/api/a", kind),
+                    Some(Rule::Block { .. })
+                ),
+                "{kind}"
+            );
+        }
     }
 
     #[test]
@@ -180,7 +225,7 @@ mod tests {
             headers: vec![],
             body: r#"{"a":1}"#.into(),
         };
-        let (method, params) = mock.handling("r1");
+        let (method, params) = mock.handling("r1", "Fetch");
         assert_eq!(method, "Fetch.fulfillRequest");
         assert_eq!(params["responseCode"], 404);
         assert_eq!(params["body"], "eyJhIjoxfQ==");

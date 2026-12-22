@@ -47,6 +47,10 @@ This is the reason prowl exists. Every change must keep it:
   it (`src/consent.rs`) and grants only on an explicit accept of "allow"; mocks
   and blocks (`src/network.rs`) run after the Document consent check, never
   instead of it.
+- A mock never supplies anything the browser runs by itself: a mocked Document
+  gets a `Content-Security-Policy` that stops every script, and mocks answer no
+  Script, Stylesheet, worker ("Other") or unknown request (`src/network.rs`). A
+  page that runs what it fetches still runs mocked data (README "Limits").
 - `grant_site` is the only `grant_` tool. Clients ask the user before it runs;
   its description tells the assistant to call it only after the user agreed.
 - Non-web schemes (`file:`, `data:`, `chrome:` …) are never opened.

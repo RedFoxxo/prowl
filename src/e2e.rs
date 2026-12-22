@@ -146,6 +146,20 @@ const a = document.createElement('a'); a.href = url; a.download = 'blob.html'; a
         "/probe/spinner" => html(
             r#"<!doctype html><title>Spinner</title><h1>Spinning</h1><div id="s"></div><script>let n = 0; setInterval(() => { s.className = 'turn' + n++ }, 40)</script>"#.into(),
         ),
+        // A page whose script, style sheet and workers come from the server.
+        "/probe/assets" => html(
+            r#"<!doctype html><title>Assets</title><h1>Assets</h1><link rel="stylesheet" href="/asset.css"><p class="hidden">Hidden by the site's style</p><p id="script">no script</p><p id="worker">no worker</p><p id="shared">no shared worker</p><p id="data">no data</p><script src="/asset.js"></script>"#.into(),
+        ),
+        "/asset.css" => (200, "text/css", Vec::new(), ".hidden { display: none }".into()),
+        "/asset.js" => (200, "text/javascript", Vec::new(), r#"script.textContent = 'real script'
+new Worker('/asset-worker.js').onmessage = e => { worker.textContent = e.data }
+new SharedWorker('/asset-shared.js').port.onmessage = e => { shared.textContent = e.data }
+navigator.sendBeacon('/asset-beacon')
+fetch('/asset.json').then(r => r.text()).then(t => { data.textContent = t })"#.into()),
+        "/asset-worker.js" => (200, "text/javascript", Vec::new(), "importScripts('/asset-import.js')".into()),
+        "/asset-import.js" => (200, "text/javascript", Vec::new(), "postMessage('real worker')".into()),
+        "/asset-shared.js" => (200, "text/javascript", Vec::new(), "onconnect = e => e.ports[0].postMessage('real shared worker')".into()),
+        "/asset.json" => (200, "application/json", Vec::new(), r#""real data""#.into()),
         "/rerender" => html(
             r#"<!doctype html><title>Rerender</title><div id="box"><button id="b">Old</button></div>
 <script>b.onclick = () => { box.innerHTML = '<button>New</button>' }</script>"#
@@ -1397,6 +1411,132 @@ scenario!(rules_belong_to_the_tab_they_were_set_on, |site| {
     assert!(clicked.contains("/api/fail → 500"), "{clicked}");
     b.close().await;
 });
+
+scenario!(scripts_in_a_mocked_page_do_not_run, |site| {
+    let mut b = test_browser(Setup::default());
+    act(&mut b, json!([{ "do": "goto", "url": site.local("/app") }])).await;
+    let body = r#"<h1>Fake</h1><p id="s">Untouched</p><input aria-label="Name">
+<script>s.textContent = 'SCRIPT RAN'</script>
+<img src="data:," onerror="s.textContent = 'ERROR HANDLER RAN'">
+<button onclick="s.textContent = 'CLICK HANDLER RAN'">Press</button>
+<a href="javascript:void(s.textContent = 'LINK RAN')">Run</a>"#;
+    // The mock's own policies, in any case, loosen nothing.
+    let page = act(
+        &mut b,
+        json!([
+            { "do": "mock", "url": "/nothing-here", "body": body, "headers": {
+                "content-type": "text/html",
+                "Content-Security-Policy": "script-src * 'unsafe-inline'",
+                "content-security-policy": "default-src * 'unsafe-inline' data:",
+                "CONTENT-SECURITY-POLICY": "script-src-elem * 'unsafe-inline'; script-src-attr 'unsafe-inline'",
+            } },
+            { "do": "goto", "url": site.local("/nothing-here") },
+            { "do": "wait", "ms": 500 }
+        ]),
+    )
+    .await;
+    assert!(page.contains("# Fake"), "{page}");
+    // prowl's own steps still work on it.
+    let after = act(
+        &mut b,
+        json!([
+            { "do": "fill", "ref": ref_of(&page, r#""Name""#), "value": "Ada" },
+            { "do": "click", "ref": ref_of(&page, r#""Press""#) },
+            { "do": "click", "ref": ref_of(&page, r#""Run""#) },
+            { "do": "wait", "ms": 500 }
+        ]),
+    )
+    .await;
+    assert!(!after.contains('✗'), "{after}");
+    let shown = read(&mut b).await;
+    assert!(
+        shown.contains("Untouched") && shown.contains("Ada"),
+        "{shown}"
+    );
+    assert!(!shown.contains(" RAN"), "{shown}");
+    b.close().await;
+});
+
+scenario!(
+    a_mock_answers_data_but_not_scripts_or_style_sheets,
+    |site| {
+        let mut b = test_browser(Setup::default());
+        act(&mut b, json!([{ "do": "goto", "url": site.local("/app") }])).await;
+        let mock = |url: &str, body: &str| json!({ "do": "mock", "url": url, "body": body });
+        act(
+            &mut b,
+            json!([
+                mock("/asset.js", "script.textContent = 'MOCKED script'"),
+                mock("/asset.css", "h1 { display: none }"),
+                mock("/asset-worker.js", "postMessage('MOCKED worker')"),
+                mock("/asset-import.js", "postMessage('MOCKED import')"),
+                mock(
+                    "/asset-shared.js",
+                    "onconnect = e => e.ports[0].postMessage('MOCKED shared')"
+                ),
+                mock("/asset.json", "mocked data"),
+                mock("/asset-beacon", "")
+            ]),
+        )
+        .await;
+        site.clear();
+        act(
+        &mut b,
+        json!([{ "do": "goto", "url": site.local("/probe/assets") }, { "do": "wait", "ms": 1000 }]),
+    )
+    .await;
+        let shown = read(&mut b).await;
+        assert!(!shown.contains("MOCKED"), "{shown}");
+        for real in [
+            "# Assets",
+            "real script",
+            "real worker",
+            "real shared worker",
+            "mocked data",
+        ] {
+            assert!(shown.contains(real), "{real}: {shown}");
+        }
+        assert!(!shown.contains("Hidden by"), "{shown}");
+        let requests = site.requests();
+        assert!(
+            !requests
+                .iter()
+                .any(|r| r.contains("/asset.json") || r.contains("/asset-beacon")),
+            "{requests:?}"
+        );
+        b.close().await;
+    }
+);
+
+scenario!(
+    a_block_still_stops_a_script_that_a_mock_also_matches,
+    |site| {
+        let mut b = test_browser(Setup::default());
+        act(&mut b, json!([{ "do": "goto", "url": site.local("/app") }])).await;
+        act(
+            &mut b,
+            json!([
+                { "do": "block", "url": "/asset.js" },
+                { "do": "mock", "url": "/asset.js", "body": "script.textContent = 'MOCKED script'" }
+            ]),
+        )
+        .await;
+        site.clear();
+        act(
+            &mut b,
+            json!([{ "do": "goto", "url": site.local("/probe/assets") }]),
+        )
+        .await;
+        let shown = read(&mut b).await;
+        assert!(shown.contains("no script"), "{shown}");
+        let requests = site.requests();
+        assert!(
+            !requests.iter().any(|r| r.ends_with("/asset.js")),
+            "{requests:?}"
+        );
+        b.close().await;
+    }
+);
 
 scenario!(a_mock_never_opens_a_site_that_is_not_allowed, |site| {
     let mut b = test_browser(Setup::default());

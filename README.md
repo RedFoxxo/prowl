@@ -250,7 +250,10 @@ is told so. Older clients keep the behaviour above: your approval rules on
 newest matching rule wins. A mocked request is answered inside the browser and
 never reaches the server; mocks add permissive CORS headers unless you set
 `access-control-allow-origin`. A mock never opens a site that is not allowed:
-the page check runs first, for mocked pages too. Rules are lost when prowl
+the page check runs first, for mocked pages too. A mock answers pages, `fetch` and
+XHR calls, preflights, beacons, event streams, images, fonts and media; scripts,
+style sheets and workers are never mocked, and a mocked page runs no scripts
+(prowl adds a `Content-Security-Policy` to it). Rules are lost when prowl
 restarts the browser to show or hide the window.
 
 ## ⚠️ Limits
@@ -266,6 +269,9 @@ restarts the browser to show or hide the window.
   `<embed>` and `<meta refresh>` navigations are checked.
 - Some sites (for example npmjs.com behind Cloudflare) show a bot check to a
   hidden browser. Use `show`, pass the check in the window, then go on.
+- A page that itself runs what it fetches (htmx, Turbo, jQuery's `.load()`,
+  `eval`) also runs scripts in mocked data. That needs such a page on a site
+  that is already open to prowl.
 - `exec_script` runs with the page's own network access, so it can reach any
   site. That's why the suggested rules deny it.
 - Page text is untrusted: a site can contain text written to steer an

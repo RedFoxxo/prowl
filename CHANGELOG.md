@@ -4,6 +4,14 @@ Versions follow [Semantic Versioning](https://semver.org/). The version lives in
 `Cargo.toml` and is reported by `prowl --version` and to MCP clients in the
 server handshake.
 
+## Unreleased
+
+- **Security: a mocked page or script no longer runs code.** A mocked page runs no
+  scripts (prowl adds a `Content-Security-Policy` to it), and scripts, style
+  sheets and workers always come from the server. Before, `mock` could run
+  model-written JavaScript on any allowed site, localhost included. A page that
+  itself runs what it fetches still does so with mocked data (README "Limits").
+
 ## 2.1.0 — 2026-12-18
 
 - TLS prefers post-quantum key exchange (X25519MLKEM768) with aws-lc-rs instead of
