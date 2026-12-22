@@ -4,7 +4,7 @@ Versions follow [Semantic Versioning](https://semver.org/). The version lives in
 `Cargo.toml` and is reported by `prowl --version` and to MCP clients in the
 server handshake.
 
-## Unreleased
+## 2.1.1 — 2026-12-22
 
 - **Security: a mocked page or script no longer runs code.** A mocked page runs no
   scripts (prowl adds a `Content-Security-Policy` to it), and scripts, style
